@@ -59,11 +59,36 @@ def show_report(report, predictions, season_label):
     st.dataframe(pd.DataFrame(predictions["rows"], columns=predictions["columns"]), hide_index=True)
 
 
+def show_cross_validation(report, season):
+    st.write(f"**Sliding-window validation (seasons before {season})**")
+    results = report.get("cross_validation")
+    if results is None:
+        st.info("Not loaded yet: run the sliding_window notebooks in notebooks/, then "
+                "`uv run python -m nba_mcp.jobs.load_cross_validation`.")
+        return
+    st.table(pd.DataFrame([
+        {"Method": method, "Folds": row["folds"],
+         "Mean accuracy ± std": f"{row['accuracy']['mean']:.2%} ± {row['accuracy']['std']:.2%}",
+         "Mean log loss": number(row["log_loss"]["mean"]), "Mean Brier": number(row["brier"]["mean"])}
+        for method, row in (("Sliding window (last 3 seasons)", results["summary"]["sliding"]),
+                            ("All prior seasons (current method)", results["summary"]["all_prior"]))
+    ]).set_index("Method"))
+    folds = {(fold["scheme"], fold["validation_season"]): fold for fold in results["folds"]}
+    st.table(pd.DataFrame([
+        {"Validation season": s, "Sliding": percent(folds["sliding", s]["accuracy"]),
+         "All prior": percent(folds["all_prior", s]["accuracy"]),
+         "Home-court baseline": percent(folds["all_prior", s]["home_court_baseline_accuracy"])}
+        for s in sorted({s for _, s in folds})
+    ]).set_index("Validation season"))
+    st.caption("Each fold trains only on seasons before its validation season. The report season is never used.")
+
+
 def show_section(section, season, season_label):
     if section["report"] is None:
         st.warning(f"The {season} {season_label.lower()} report is unavailable. {section['reason']}")
     else:
         show_report(section["report"], section["predictions"], season_label)
+        show_cross_validation(section["report"], season)
 
 
 def show_2025_26(result):

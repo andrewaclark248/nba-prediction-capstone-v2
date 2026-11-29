@@ -51,6 +51,7 @@ The tools are in `server.py`. At startup it downloads the model package if it is
 | `server.py` | `nba-mcp-http`: the prediction tools, pregame features and the loaded model |
 | `jobs/training.py` | `nba-train` and `nba-evaluate` |
 | `jobs/build_validation.py` | Exports the saved predictions to `jobs/validation/` |
+| `jobs/load_cross_validation.py` | Adds the sliding-window results to the saved reports |
 | `jobs/features.py` | Builds the 91 pregame features, one row per game, from the player rows |
 | `modeling.py` | The notebook's model code |
 | `packaging.py` | Builds, uploads and downloads the MLflow package |
@@ -98,6 +99,20 @@ notebook to run it. To rebuild them:
 ```bash
 uv run --with nbclient --with ipykernel python scripts/build_season_notebooks.py
 ```
+
+### Sliding-window validation
+
+Two notebooks compare training on the last 3 seasons with training on all prior seasons, over the three
+seasons before each report season. They import `nba_mcp`, so they run from the repo. Then a job adds their
+results (`notebooks/outputs/<season>_sliding_window.json`) to the saved reports:
+
+```bash
+uv run --with nbclient --with ipykernel jupyter-execute --inplace --timeout=900 notebooks/sliding_window_2025_26.ipynb
+uv run --with nbclient --with ipykernel jupyter-execute --inplace --timeout=900 notebooks/sliding_window_2026_27.ipynb
+uv run python -m nba_mcp.jobs.load_cross_validation
+```
+
+Rerun the job after `nba-evaluate` or `nba-train --retrain`: they save a new report without this section.
 
 ## Test
 
