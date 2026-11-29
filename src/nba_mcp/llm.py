@@ -5,11 +5,18 @@ from dataclasses import dataclass
 from typing import Any
 
 from mcp.types import Tool
-from openai import AsyncOpenAI, OpenAIError
+from openai import APIConnectionError, AsyncOpenAI, InternalServerError, OpenAIError, RateLimitError
+
+TIMEOUT = 90  # seconds per attempt; the SDK default is ten minutes
+RETRYABLE = (APIConnectionError, RateLimitError, InternalServerError)  # timeouts are connection errors
 
 
 class LLMError(Exception):
     """The model could not be reached, or did not produce an answer."""
+
+    def __init__(self, message: str, *, retryable: bool = False) -> None:
+        super().__init__(message)
+        self.retryable = retryable
 
 
 @dataclass(frozen=True)
@@ -56,7 +63,7 @@ class OpenAILLM:
         if missing:
             raise LLMError(f"Set these environment variables first: {', '.join(missing)}")
         self._model = os.environ["OPENAI_MODEL"]
-        self._client = AsyncOpenAI()  # reads OPENAI_API_KEY
+        self._client = AsyncOpenAI(timeout=TIMEOUT)  # reads OPENAI_API_KEY
 
     async def respond(self, instructions: str, history: list[Any], tools: list[Tool]) -> LLMReply:
         try:
@@ -67,7 +74,8 @@ class OpenAILLM:
                 tools=[to_function(tool) for tool in tools],
             )
         except OpenAIError as error:
-            raise LLMError(f"OpenAI request failed: {error}") from error
+            retryable = isinstance(error, RETRYABLE)
+            raise LLMError(f"OpenAI request failed: {error}", retryable=retryable) from error
 
         tool_calls = [
             ToolCall(item.call_id, item.name, item.arguments)

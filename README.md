@@ -1,65 +1,113 @@
 # nba-prediction-capstone-v2
 
-Type a question such as "How accurate was my model in 2025-26?". The agent lets an LLM
-choose an MCP tool, runs it against your saved predictions, and answers from the result.
+Two NBA home-win models, trained once: 2025-26 (evaluated on that finished season) and 2026-27
+(an MLflow package, for matchup forecasts). Exposed as MCP tools and used from a Streamlit app.
 
 ## Run
 
-Run all commands from this directory.
+Run all commands from this directory. To set up and start everything:
+
+```bash
+aws login                     # models and reports are in S3
+scripts/start_local.sh        # then open http://localhost:8501; Ctrl-C stops everything
+```
+
+To run without AWS: `NBA_MODEL_STORE=data/model-store scripts/start_local.sh`. Or step by step:
 
 ```bash
 uv sync
-export OPENAI_API_KEY=...     # required
-export OPENAI_MODEL=...       # required: a Responses API model with function calling
-uv run nba-agent              # starts the MCP server itself; 'exit' to quit
+mkdir -p data && cp ~/Downloads/all_combined\ \(21\).parquet data/   # read-only input
+uv run nba-train                                 # once; --retrain trains and publishes both again
+uv run nba-mcp-http                              # loads the 2026-27 model: http://127.0.0.1:8010/mcp
+export OPENAI_API_KEY=... OPENAI_MODEL=...       # only "Ask" needs these
+uv run streamlit run app.py --server.address localhost
 ```
 
-| Variable | Required | Purpose |
+After 2026-27 games finish and are in the source file, `uv run nba-evaluate` rebuilds that season's
+backtest. It does not train.
+
+## What each button does
+
+Handlers are in `app.py`. A result is saved in session state, so a rerun never repeats a request.
+
+| Button | Handler | Calls |
 |---|---|---|
-| `OPENAI_API_KEY` | yes | Provider credential (not passed to the MCP server) |
-| `OPENAI_MODEL` | yes | Model name |
-| `NBA_EXPERIMENTS_DIR` | no | Experiments folder; default `data/experiments` |
+| 2025–26 season report | `handle_2025_26_report` | MCP tool `get_2025_26_results`: loads the saved report |
+| 2026–27 season report | `handle_2026_27_report` | MCP tool `get_2026_27_results`: loads the saved backtest |
+| Predict matchup | `handle_matchup` | MCP tool `predict_matchup(home_team, away_team, game_date)`: builds the game's features, then scores it |
+| Ask | `handle_question` | `agent.ask_predictions`: the LLM chooses the tools |
 
-Your messages and tool results are sent to OpenAI. Tool calls and results are printed
-to stderr so you can trace each answer.
+The tools are in `server.py`. At startup it downloads the model package if it is not already in
+`NBA_STATE_DIR`, and loads it with `mlflow.pyfunc.load_model`. It does not start without a model.
 
-## Browser UI
+| File | Purpose |
+|---|---|
+| `server.py` | `nba-mcp-http`: the prediction tools, pregame features and the loaded model |
+| `jobs/training.py` | `nba-train` and `nba-evaluate` |
+| `jobs/features.py` | Builds the 91 pregame features, one row per game, from the player rows |
+| `modeling.py` | The notebook's model code |
+| `packaging.py` | Builds, uploads and downloads the MLflow package |
+| `inference.py` | Copied into the MLflow package: feature order, scaling, network |
+| `report.py` | Builds, saves and loads season reports |
+| `schedule.py` | Remaining games, opponents and games between two teams, for the dropdowns |
+| `display.py` | Draws results on the page |
+
+"Ask" sends your question and the tool results, including every 2025-26 game, to OpenAI.
+
+## Settings
+
+| Variable | Default | Contents |
+|---|---|---|
+| `NBA_SOURCE_PATH` | `data/all_combined (21).parquet` | Finished games: one row per player per game |
+| `NBA_SCHEDULE_PATH` | `data/schedule_2026_27.csv` | Written by `scripts/build_schedule.py` |
+| `NBA_GAMES_PATH` | `data/games.csv` | Teams for past games (optional) |
+| `NBA_MODEL_STORE` | `s3://nba-capstone-trained-models` | Model packages and reports: S3 or a local folder |
+| `NBA_STATE_DIR` | `data/state` | The model's local copy and the MLflow database |
+| `NBA_MCP_PORT` | 8010 | Loopback port |
+
+## Schedule and matchups
+
+The dropdowns offer only games still to be played, from a CSV built once from the NBA's PDF:
 
 ```bash
-uv run streamlit run app.py
+# Save the PDF as data/2026-27-NBA-Regular-Season-Schedule-By-Date.pdf (it is public):
+# https://cdn.nba.com/manage/2026/08/2026-27-NBA-Regular-Season-Schedule-By-Date.pdf
+uv run --with pdfplumber python scripts/build_schedule.py
 ```
 
-It needs the same variables as `nba-agent`. The dropdowns list what is in the experiments
-folder; the current selection is sent with each question. Streamlit listens on all network
-interfaces by default, so add `--server.address localhost` to keep it on this machine.
+The PDF is as of August 13, 2026: later changes, and games decided by NBA Cup results, are not in it.
 
-## Call path
+`predict_matchup` adds the game to the source as one unplayed row and runs `build_features`, the same
+function training uses. Its six health inputs are those of a game with no injury report (health 10,
+low count 0, report available 0), so forecasts ignore injuries. Team form goes through the last game
+in the source; the app warns when that is more than 7 days before the game.
 
-`app.py` (browser) and `nba-agent` (terminal) both go through `Agent.ask` in `agent.py`:
+## Notebooks
 
-`agent.py` (loop, history, MCP client) → `llm.py` (OpenAI) → `agent.py` → `server.py`
-(MCP tool) → `predictions.py` (read CSV) → `evaluation.py` (score) → back to `agent.py`.
+`notebooks/` has the original and one notebook per season. Place `all_combined (21).parquet` beside a
+notebook to run it. To rebuild them:
+
+```bash
+uv run --with nbclient --with ipykernel python scripts/build_season_notebooks.py
+```
 
 ## Test
 
-No API key needed.
+No API key or AWS credentials needed.
 
 ```bash
-uv run pytest --ignore=tests/test_evaluation.py   # wiring: UI, agent, LLM client, discovery
-uv run pytest tests/test_evaluation.py            # scoring: red until evaluate_season is written
+uv run pytest tests/test_integration.py           # the integration cases
+uv run pytest --ignore=tests/test_evaluation.py   # everything except the scoring TODO
+uv run pytest tests/test_evaluation.py            # red until evaluate_season is written
 ```
 
-## Data
+## Experiment chat
 
-The server reads `<experiments folder>/<experiment_id>/evaluation_predictions.csv`
-(`data/` is git-ignored). Required columns: `season`, `game_id`, `home_win`,
-`p_home_network`; extra columns are ignored.
-
-## Optional: use the same server from Claude Code
+The original page and tool remain: choose "Experiment chat" in the sidebar, or run `uv run nba-agent`.
+They use the stdio server `nba-mcp` with `get_model_evaluation`, and read
+`$NBA_EXPERIMENTS_DIR/<experiment_id>/evaluation_predictions.csv` (default `data/experiments`; columns
+`season`, `game_id`, `home_win`, `p_home_network`). Setting `NBA_EXPERIMENTS_DIR` opens the app on this page.
 
 ```bash
 claude mcp add --transport stdio --scope local nba-prediction -- uv run --directory "$PWD" nba-mcp
-claude mcp get nba-prediction
 ```
-
-To use another experiments folder, add `-e NBA_EXPERIMENTS_DIR=/path` after `nba-prediction`.

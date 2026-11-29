@@ -5,13 +5,15 @@ import json
 import os
 import signal
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from typing import Any, Protocol
 
+import httpx
 from mcp import ClientSession, McpError, StdioServerParameters
 from mcp.client.stdio import stdio_client
+from mcp.client.streamable_http import streamable_http_client
 from mcp.types import Tool
 
 from nba_mcp.llm import (
@@ -38,6 +40,10 @@ You answer questions about the user's NBA prediction model.
 - Report accuracy as a percentage with the correct and total game counts, and name the
   experiment and source file. If no games were evaluated, say so; that is not 0%.
 - If a tool returns an error, explain it and give no figures.
+- Keep held-out results and backtests separate, and say which one you give.
+- Call predict_matchup only when the user gives the date and the home team. Otherwise ask for them.
+- With a forecast, say which date its team form goes through and that it ignores injuries.
+- If results are unavailable, say so with the reason.
 """
 
 
@@ -83,10 +89,16 @@ class Agent:
             arguments = json.loads(call.arguments)
             result = await self.session.call_tool(call.name, arguments, TOOL_TIMEOUT)
             text = "\n".join(c.text for c in result.content if c.type == "text")
-            output = f"ERROR: {text}" if result.isError else text
+            if result.isError:
+                output = f"ERROR: {text}"
+            elif result.structuredContent is not None:
+                # The same data as the text, without indentation.
+                output = json.dumps(result.structuredContent, separators=(",", ":"))
+            else:
+                output = text
         except (ValueError, McpError) as error:  # bad JSON or arguments, or an MCP failure
             output = f"ERROR: {error}"
-        print(f"[tool result] {output}", file=sys.stderr)
+        print(f"[tool result] {output[:500]}", file=sys.stderr)
         return output
 
 
@@ -104,6 +116,75 @@ async def start_agent(llm: LLM, params: StdioServerParameters | None = None) -> 
             await session.initialize()
             tools = (await session.list_tools()).tools
             yield Agent(session, tools, llm)
+
+
+def mcp_url() -> str:
+    return f"http://127.0.0.1:{os.environ.get('NBA_MCP_PORT', '8010')}/mcp"
+
+
+class ToolError(Exception):
+    """A prediction tool could not be reached, or failed."""
+
+
+@asynccontextmanager
+async def prediction_session() -> AsyncIterator[ClientSession]:
+    """Connect to the prediction tools' HTTP server, which must already be running."""
+    url = mcp_url()
+    timeout = httpx.Timeout(10, read=TOOL_TIMEOUT.total_seconds())
+    async with httpx.AsyncClient(timeout=timeout, trust_env=False) as client:
+        async with streamable_http_client(url, http_client=client) as (read, write, _):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                yield session
+
+
+def _run(work: Callable[[ClientSession], Awaitable[Any]]) -> Any:
+    """Run one piece of work on a new connection, from synchronous code."""
+
+    async def connected() -> Any:
+        async with prediction_session() as session:
+            try:
+                return await work(session), None
+            except (LLMError, ToolError) as error:
+                return None, error  # raised here, it would become an ExceptionGroup
+
+    cause: BaseException | None = None
+    try:
+        result, error = asyncio.run(connected())
+    except* (httpx.HTTPError, McpError, OSError) as group:
+        cause = group  # an error raised in here would become an ExceptionGroup too
+    if cause:
+        while isinstance(cause, BaseExceptionGroup):
+            cause = cause.exceptions[0]
+        raise ToolError(f"The MCP server at {mcp_url()} is not available ({cause}).") from cause
+    if error:
+        raise error
+    return result
+
+
+def call_prediction_tool(name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Call one known tool directly, with no LLM, and return its structured value."""
+
+    async def work(session: ClientSession) -> dict[str, Any]:
+        result = await session.call_tool(name, arguments or {}, TOOL_TIMEOUT)
+        if result.isError or result.structuredContent is None:
+            text = "\n".join(c.text for c in result.content if c.type == "text")
+            raise ToolError(text or f"{name} returned no data.")
+        return result.structuredContent
+
+    return _run(work)
+
+
+def ask_predictions(question: str, history: list[Any], llm: LLM | None = None) -> tuple[str, list[Any]]:
+    """Answer a typed question with the prediction tools: (answer, updated history)."""
+    llm = llm or OpenAILLM()
+
+    async def work(session: ClientSession) -> tuple[str, list[Any]]:
+        agent = Agent(session, (await session.list_tools()).tools, llm)
+        agent.history = history
+        return await agent.ask(question), agent.history
+
+    return _run(work)
 
 
 def ask_once(
