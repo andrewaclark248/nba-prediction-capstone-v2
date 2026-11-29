@@ -24,7 +24,13 @@ uv run streamlit run app.py --server.address localhost
 ```
 
 After 2026-27 games finish and are in the source file, `uv run nba-evaluate` rebuilds that season's
-backtest. It does not train.
+backtest. It does not train. Then rebuild the files that "Ask" reads, and commit them:
+
+```bash
+uv run python -m nba_mcp.jobs.build_validation
+```
+
+This copies the saved reports' game predictions to `jobs/validation/<season>.csv`.
 
 ## What each button does
 
@@ -35,7 +41,7 @@ Handlers are in `app.py`. A result is saved in session state, so a rerun never r
 | 2025–26 season report | `handle_2025_26_report` | MCP tool `get_2025_26_results`: loads the saved report |
 | 2026–27 season report | `handle_2026_27_report` | MCP tool `get_2026_27_results`: loads the saved backtest |
 | Predict matchup | `handle_matchup` | MCP tool `predict_matchup(home_team, away_team, game_date)`: builds the game's features, then scores it |
-| Ask | `handle_question` | `agent.ask_predictions`: the LLM chooses the tools |
+| Ask | `handle_question` | `agent.ask_predictions`: the LLM may call only `get_validation` and `predict_matchup` |
 
 The tools are in `server.py`. At startup it downloads the model package if it is not already in
 `NBA_STATE_DIR`, and loads it with `mlflow.pyfunc.load_model`. It does not start without a model.
@@ -44,6 +50,7 @@ The tools are in `server.py`. At startup it downloads the model package if it is
 |---|---|
 | `server.py` | `nba-mcp-http`: the prediction tools, pregame features and the loaded model |
 | `jobs/training.py` | `nba-train` and `nba-evaluate` |
+| `jobs/build_validation.py` | Exports the saved predictions to `jobs/validation/` |
 | `jobs/features.py` | Builds the 91 pregame features, one row per game, from the player rows |
 | `modeling.py` | The notebook's model code |
 | `packaging.py` | Builds, uploads and downloads the MLflow package |
@@ -52,7 +59,8 @@ The tools are in `server.py`. At startup it downloads the model package if it is
 | `schedule.py` | Remaining games, opponents and games between two teams, for the dropdowns |
 | `display.py` | Draws results on the page |
 
-"Ask" sends your question and the tool results, including every 2025-26 game, to OpenAI.
+"Ask" sends your question, the conversation and the tool results, including every game of a season it
+looks up, to OpenAI. To try the sample and out-of-scope questions: `uv run python scripts/check_ask.py`.
 
 ## Settings
 
@@ -97,17 +105,5 @@ No API key or AWS credentials needed.
 
 ```bash
 uv run pytest tests/test_integration.py           # the integration cases
-uv run pytest --ignore=tests/test_evaluation.py   # everything except the scoring TODO
-uv run pytest tests/test_evaluation.py            # red until evaluate_season is written
-```
-
-## Experiment chat
-
-The original page and tool remain: choose "Experiment chat" in the sidebar, or run `uv run nba-agent`.
-They use the stdio server `nba-mcp` with `get_model_evaluation`, and read
-`$NBA_EXPERIMENTS_DIR/<experiment_id>/evaluation_predictions.csv` (default `data/experiments`; columns
-`season`, `game_id`, `home_win`, `p_home_network`). Setting `NBA_EXPERIMENTS_DIR` opens the app on this page.
-
-```bash
-claude mcp add --transport stdio --scope local nba-prediction -- uv run --directory "$PWD" nba-mcp
+uv run pytest                                     # everything
 ```

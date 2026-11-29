@@ -1,16 +1,14 @@
 """Streamlit pages. Each button below names the function that handles its click."""
 
-import os
 import threading
 from datetime import datetime
 
 import streamlit as st
 
 from nba_mcp import schedule
-from nba_mcp.agent import ToolError, ask_once, ask_predictions, call_prediction_tool
+from nba_mcp.agent import SAMPLE_QUESTIONS, ToolError, ask_predictions, call_prediction_tool
 from nba_mcp.display import show_result
 from nba_mcp.llm import LLMError
-from nba_mcp.predictions import experiments_dir, list_experiments, list_seasons
 from nba_mcp.teams import TEAMS
 
 # --- Season predictions: button handlers --------------------------------------------------
@@ -67,10 +65,7 @@ def handle_question():
         try:
             answer, page["history"] = ask_predictions(question, page["history"])
             page["result"] = ("answer", answer)
-        except LLMError as error:
-            retry = " Your question is kept: press Ask to try again." if error.retryable else ""
-            page["result"] = ("error", f"{error}{retry}")
-        except ToolError as error:
+        except (LLMError, ToolError) as error:
             page["result"] = ("error", str(error))
 
 
@@ -129,69 +124,14 @@ def predictions_page():
     st.text_area("Question", key="question",
                  placeholder="How did the model do on Detroit games last season?")
     st.button("Ask", on_click=handle_question)
+    st.caption("Ask about the model's game predictions and accuracy for 2025-26 and 2026-27.")
+    with st.expander("Sample questions"):
+        for question in SAMPLE_QUESTIONS:
+            st.code(question, language=None)  # has a copy button
 
     if page["result"]:
         show_result(*page["result"])
 
 
-# --- Experiment chat: the original page ---------------------------------------------------
-
-
-def experiment_view():
-    # session_state is per browser session, so conversations stay independent.
-    # messages: (role, text) pairs shown on screen. history: the agent's record of the conversation.
-    conversation = st.session_state.setdefault(
-        "conversation", {"messages": [], "history": [], "lock": threading.Lock()}
-    )
-    # A dropdown change starts a new run even while another run is waiting for the agent.
-    # Wait for that answer to be saved, so this run can show it.
-    with conversation["lock"]:
-        pass
-
-    experiments = list_experiments()
-    experiment_id = st.sidebar.selectbox("Experiment", experiments)
-    seasons = []
-    if experiment_id:
-        try:
-            seasons = list_seasons(experiment_id)
-        except (OSError, ValueError) as error:
-            st.sidebar.error(str(error))
-    else:
-        st.sidebar.warning(f"No experiments found in {experiments_dir()}")
-    season = st.sidebar.selectbox("Season", seasons)
-
-    for role, text in conversation["messages"]:
-        st.chat_message(role).markdown(text)
-
-    # The question comes in here. chat_input returns text only on the run where it was submitted;
-    # any other rerun, such as a dropdown change, gets None and skips this block.
-    question = st.chat_input(
-        "Ask about your model", disabled=season is None, submit_mode="disable"
-    )
-    if question:
-        conversation["messages"].append(("user", question))
-        st.chat_message("user").markdown(question)
-
-        with conversation["lock"], st.chat_message("assistant"), st.spinner("Working..."):
-            try:
-                # The question goes to the agent here.
-                answer, conversation["history"] = ask_once(
-                    question, experiment_id, season, conversation["history"]
-                )
-            except LLMError as error:
-                answer = f"Error: {error}"
-            # Save before using st again: if a newer run has started, the next st call stops this one.
-            conversation["messages"].append(("assistant", answer))
-
-            # The answer appears here.
-            st.markdown(answer)
-
-
 st.title("NBA model Q&A")
-EXPERIMENTS, PREDICTIONS = "Experiment chat", "Season predictions"
-# Open on the experiment chat only where an experiments folder has been configured.
-view = st.sidebar.radio("View", [PREDICTIONS, EXPERIMENTS], index=int("NBA_EXPERIMENTS_DIR" in os.environ))
-if view == PREDICTIONS:
-    predictions_page()
-else:
-    experiment_view()
+predictions_page()

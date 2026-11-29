@@ -5,6 +5,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 unset VIRTUAL_ENV
+if [ -f .env ]; then set -a; source .env; set +a; fi
 
 fail() { echo "Error: $*" >&2; exit 1; }
 
