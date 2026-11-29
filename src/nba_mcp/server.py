@@ -1,18 +1,12 @@
-"""MCP entry points.
-
-`predictions` serves the three prediction tools over HTTP at /mcp (`nba-mcp-http`).
-`mcp` is the original stdio server with get_model_evaluation (`nba-mcp`). Over stdio,
-stdout carries the protocol: never print() here.
-"""
+"""The MCP server: serves the tools below over HTTP at /mcp (`nba-mcp-http`)."""
 
 import json
 import os
 import shutil
 import sys
-from dataclasses import asdict
 from functools import cache
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import mlflow.pyfunc
 import pandas as pd
@@ -20,44 +14,11 @@ from mcp.server.fastmcp import FastMCP
 from pydantic import Field
 
 from nba_mcp import packaging, report
-from nba_mcp.evaluation import evaluate_season
+from nba_mcp.jobs import build_validation
 from nba_mcp.jobs.features import build_features
 from nba_mcp.jobs.training import source_path
 from nba_mcp.modeling import PREGAME_FEATURES
-from nba_mcp.predictions import load_predictions, predictions_path
 from nba_mcp.teams import TEAMS
-
-mcp = FastMCP("nba-prediction", log_level="WARNING")  # keep the chat terminal readable
-
-
-@mcp.tool()
-def get_model_evaluation(
-    experiment_id: Annotated[
-        str, Field(description="Experiment folder name. Ask the user if it is not known.")
-    ],
-    season: Annotated[
-        str,
-        Field(
-            description='NBA season as YYYY-YY with a plain hyphen, e.g. "2025-26".',
-            pattern=r"^\d{4}-\d{2}$",
-        ),
-    ],
-) -> dict[str, Any]:
-    """Report how accurately one experiment's model predicted winners in the named NBA season.
-
-    Use this for questions such as "How accurate was my model during the 2025-26 NBA
-    season?". Figures are calculated from that experiment's saved game predictions and
-    cover only the named season. Returns games_evaluated, correct_predictions, accuracy
-    (a fraction; null when no games were evaluated) and source_csv, the file scored.
-    """
-    path = predictions_path(experiment_id)
-    games = load_predictions(path)
-    result = evaluate_season(games, season)
-    return {"experiment_id": experiment_id, "source_csv": str(path), **asdict(result)}
-
-
-# --- prediction tools ----------------------------------------------------------------------
-
 
 MODEL = None  # the 2026-27 MLflow pyfunc model; main_http loads it once
 
@@ -136,6 +97,37 @@ def get_2026_27_results() -> dict[str, Any]:
 
 
 @predictions.tool()
+def get_validation(season: Literal["2025-26", "2026-27"]) -> dict[str, Any]:
+    """Game-by-game results for one finished-games season: what the model predicted, who actually
+    won, and whether it was right, plus precomputed summary numbers. Use it for any question about
+    past accuracy, teams, or specific past games. Call it once per season, or for both seasons when
+    comparing. Use the summary for totals and percentages; don't recount the rows.
+    """
+    path = build_validation.FOLDER / f"{season}.csv"
+    games = pd.read_csv(path, dtype={"game_id": str})
+    picked_home = games["predicted_winner"] == games["home_team"]
+
+    def accuracy(correct):
+        return float(correct.mean()) if len(correct) else None
+
+    sides = [games[[side, "correct"]].set_axis(["team", "correct"], axis=1) for side in ("home_team", "away_team")]
+    by_team = [{"team": team, "games": int(g.size), "correct": int(g.sum()), "accuracy": accuracy(g)}
+               for team, g in pd.concat(sides).groupby("team")["correct"]]
+    return {
+        "season": season,
+        "evaluation": "held-out season" if season == "2025-26" else "backtest of the preseason model",
+        "summary": {
+            "games": len(games), "correct": int(games["correct"].sum()), "accuracy": accuracy(games["correct"]),
+            "home_court_baseline_accuracy": accuracy(games["actual_winner"] == games["home_team"]),
+            "accuracy_when_picking_home": accuracy(games.loc[picked_home, "correct"]),
+            "accuracy_when_picking_away": accuracy(games.loc[~picked_home, "correct"]),
+            "by_team": sorted(by_team, key=lambda t: (-t["accuracy"], t["team"])),
+        },
+        "games_csv": path.read_text(),
+    }
+
+
+@predictions.tool()
 def predict_matchup(
     home_team: Annotated[str, Field(description='Home team code, e.g. "BOS".')],
     away_team: Annotated[str, Field(description='Away team code, e.g. "DET".')],
@@ -145,19 +137,18 @@ def predict_matchup(
 
     Call this only when the user has given both teams, which one is at home, and the date; there is
     no schedule tool, and the game is not checked against a schedule. Team form comes from games
-    through last_data_date. Injury reports are not used.
+    through last_data_date. Injury reports are not used. `inputs` has the model's 91 inputs for the
+    two teams, e.g. home_pts_l10 and away_pts_l10 (averages over each team's last ten games).
     """
     if home_team not in TEAMS or away_team not in TEAMS or home_team == away_team:
         raise ValueError(f"Give two different team codes from: {', '.join(TEAMS)}")
-    output = MODEL.predict(game_features(home_team, away_team, game_date))
+    features = game_features(home_team, away_team, game_date)
+    output = MODEL.predict(features)
     return {"home_team": home_team, "away_team": away_team, "game_date": game_date,
             "home_win_probability": float(output["home_win_probability"].iloc[0]),
             "model_version": output["model_version"].iloc[0],
-            "last_data_date": str(load_players()["game_date"].max().date())}
-
-
-def main() -> None:
-    mcp.run(transport="stdio")
+            "last_data_date": str(load_players()["game_date"].max().date()),
+            "inputs": features.iloc[0].round(4).to_dict()}
 
 
 def main_http() -> None:
@@ -169,4 +160,4 @@ def main_http() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    main_http()

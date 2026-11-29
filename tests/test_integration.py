@@ -48,7 +48,7 @@ def free_port():
 @pytest.fixture
 def data(tmp_path, monkeypatch):
     """Point every path at an empty folder and every port at a free one."""
-    for name in ("NBA_EXPERIMENTS_DIR", "OPENAI_API_KEY", "OPENAI_MODEL", "AWS_PROFILE"):
+    for name in ("OPENAI_API_KEY", "OPENAI_MODEL", "AWS_PROFILE"):
         monkeypatch.delenv(name, raising=False)
     paths = {
         "NBA_STATE_DIR": "state", "NBA_SOURCE_PATH": "players.parquet",
@@ -389,6 +389,8 @@ def test_matchup_tool(matchups, stored_model, monkeypatch):
     reads, read_parquet = [], server.pd.read_parquet
     monkeypatch.setattr(server.pd, "read_parquet", lambda path: reads.append(path) or read_parquet(path))
     result = server.predict_matchup("BOS", "DET", "2026-03-12")
+    inputs = result.pop("inputs")
+    assert list(inputs) == PREGAME_FEATURES and inputs["diff_win_pct_l10"] == 0.8
     assert result.pop("home_win_probability") == pytest.approx(BOS_HOME, abs=1e-6)
     assert result == {"home_team": "BOS", "away_team": "DET", "game_date": "2026-03-12",
                       "model_version": VERSION, "last_data_date": "2026-03-10"}
@@ -447,7 +449,7 @@ def openai_client(monkeypatch):
         step = double.steps.pop(0)
         if isinstance(step, Exception):
             raise step
-        calls = [SimpleNamespace(type="function_call", call_id=i, name=n, arguments="{}") for i, n in step[1]]
+        calls = [SimpleNamespace(type="function_call", call_id=i, name=n, arguments=a) for i, n, a in step[1]]
         return SimpleNamespace(output=calls, output_text=step[0], status="completed")
 
     client = SimpleNamespace(responses=SimpleNamespace(create=create))
@@ -455,14 +457,13 @@ def openai_client(monkeypatch):
     return double
 
 
-def test_7_ask_success(app, data, openai_client, requests_made, monkeypatch):
-    seed_2025_26()
-    player_rows([LAST_SEASON]).to_parquet(data / "players.parquet")
-    seed_backtest(monkeypatch)
+def test_7_ask_success(app, openai_client, requests_made):
+    assert [c.value for c in app.code] == agent.SAMPLE_QUESTIONS
     question = "Is the new model doing better than the frozen one so far?"
     openai_client.steps += [
-        ("", [("call_a", "get_2025_26_results"), ("call_b", "get_2026_27_results")]),
-        ("The frozen model made 3 of 4 picks; this season has no results yet.", []),
+        ("", [("call_a", "get_validation", '{"season": "2025-26"}'),
+              ("call_b", "get_validation", '{"season": "2026-27"}')]),
+        ("852 of 1,230 last season; 92 of 139 so far this season.", []),
     ]
     app.text_area(key="question").set_value(question).run()
     assert openai_client.requests == []  # typing sends nothing
@@ -472,16 +473,13 @@ def test_7_ask_success(app, data, openai_client, requests_made, monkeypatch):
 
     first, second = openai_client.requests
     assert {"role": "user", "content": question} in first["input"]
-    assert {t["name"] for t in first["tools"]} == {
-        "get_2025_26_results", "get_2026_27_results", "predict_matchup"}
+    assert {t["name"] for t in first["tools"]} == {"get_validation", "predict_matchup"}
     outputs = {i["call_id"]: json.loads(i["output"]) for i in second["input"]
                if isinstance(i, dict) and i.get("type") == "function_call_output"}
     assert set(outputs) == {"call_a", "call_b"}
-    assert outputs["call_a"]["season"] == "2025-26"
-    assert outputs["call_a"]["held_out"]["report"]["correct"] == 3
-    assert outputs["call_b"]["season"] == "2026-27"
-    assert outputs["call_b"]["backtest"]["status"] == "unavailable"
-    assert "The frozen model made 3 of 4 picks; this season has no results yet." in text(app)
+    assert outputs["call_a"]["summary"]["correct"] == 852
+    assert outputs["call_b"]["summary"]["correct"] == 92
+    assert "852 of 1,230 last season; 92 of 139 so far this season." in text(app)
 
 
 def test_8_ask_failure(app, openai_client):
@@ -492,7 +490,7 @@ def test_8_ask_failure(app, openai_client):
 
     assert len(openai_client.requests) == 1
     [error] = app.error
-    assert "timed out" in error.value and "press Ask to try again" in error.value
+    assert "timed out" in error.value
     assert app.text_area(key="question").value == question
     assert "Answer" not in [s.value for s in app.subheader]
     assert not app.metric and not app.dataframe

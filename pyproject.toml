@@ -17,8 +17,6 @@ dependencies = [
 ]
 
 [project.scripts]
-nba-mcp = "nba_mcp.server:main"
-nba-agent = "nba_mcp.agent:main"
 nba-mcp-http = "nba_mcp.server:main_http"
 nba-train = "nba_mcp.jobs.training:main"
 nba-evaluate = "nba_mcp.jobs.training:main_evaluate"

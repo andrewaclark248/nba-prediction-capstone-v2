@@ -18,7 +18,7 @@ import pandas as pd
 
 from nba_mcp import modeling, packaging, report, schedule
 from nba_mcp.jobs import features
-from nba_mcp.predictions import REPO_ROOT
+from nba_mcp.schedule import REPO_ROOT
 
 SOURCE_NAME = "all_combined (21).parquet"
 

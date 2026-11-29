@@ -18,7 +18,7 @@ import numpy as np
 import pandas as pd
 
 from nba_mcp.modeling import metrics
-from nba_mcp.predictions import REPO_ROOT
+from nba_mcp.schedule import REPO_ROOT
 
 # --- building ------------------------------------------------------------------------------
 

@@ -10,8 +10,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from nba_mcp.predictions import REPO_ROOT
-
+REPO_ROOT = Path(__file__).resolve().parents[2]
 COLUMNS = ["game_id", "season", "game_date", "tipoff_utc", "home_team", "away_team"]
 
 

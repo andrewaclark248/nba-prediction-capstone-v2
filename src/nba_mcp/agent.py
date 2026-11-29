@@ -3,7 +3,6 @@
 import asyncio
 import json
 import os
-import signal
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
@@ -11,8 +10,7 @@ from datetime import timedelta
 from typing import Any, Protocol
 
 import httpx
-from mcp import ClientSession, McpError, StdioServerParameters
-from mcp.client.stdio import stdio_client
+from mcp import ClientSession, McpError
 from mcp.client.streamable_http import streamable_http_client
 from mcp.types import Tool
 
@@ -21,7 +19,6 @@ from nba_mcp.llm import (
     LLMReply,
     OpenAILLM,
     ToolCall,
-    context_message,
     tool_result,
     user_message,
 )
@@ -29,22 +26,37 @@ from nba_mcp.llm import (
 MAX_LLM_CALLS = 8  # per question, so a confused model cannot loop forever
 TOOL_TIMEOUT = timedelta(seconds=60)
 
+LLM_TOOLS = {"get_validation", "predict_matchup"}  # the app's buttons call the others directly
+
 INSTRUCTIONS = """\
-You answer questions about the user's NBA prediction model.
-- Take every performance figure from a tool result. Never estimate or recall one.
-- Take tool arguments from the conversation. If a required one, such as experiment_id,
-  is missing and cannot be resolved from it, ask the user. Never invent a value.
-- A "Selected in the app" note gives the experiment_id and season for the question after
-  it. Use them unless that question names others. The latest note replaces earlier ones.
-- Write seasons as YYYY-YY with a plain hyphen, e.g. 2025-26.
-- Report accuracy as a percentage with the correct and total game counts, and name the
-  experiment and source file. If no games were evaluated, say so; that is not 0%.
-- If a tool returns an error, explain it and give no figures.
-- Keep held-out results and backtests separate, and say which one you give.
-- Call predict_matchup only when the user gives the date and the home team. Otherwise ask for them.
-- With a forecast, say which date its team form goes through and that it ignores injuries.
-- If results are unavailable, say so with the reason.
+You answer questions about this project's NBA home-win prediction model: its predictions
+for upcoming games and its accuracy on finished games, for the 2025-26 and 2026-27 seasons
+only.
+- Every number you state must come from a tool result in this conversation. Use the
+  summary for totals and percentages. Never estimate or use outside knowledge.
+- Past games and accuracy: call get_validation for the season asked about. If none is
+  named, use 2026-27. For comparisons, call it for both. Say whether you're using the
+  2025-26 held-out season or the 2026-27 backtest.
+- Upcoming games: call predict_matchup. It needs home team, away team and date. If they
+  aren't given, ask; never guess. Give probabilities, not certainties.
+- "Why is X favored": describe the inputs predict_matchup returns and compare the teams.
+  Say these are the model's inputs; don't claim which one mattered most.
+- Answer greetings or "what can you do" directly, without tools.
+- Out of scope: decline in one sentence and suggest an in-scope question. This covers
+  betting advice, championship or season-long favorites, player stats, injuries or news,
+  trades, other seasons or sports, and anything unrelated to this model.
 """
+
+SAMPLE_QUESTIONS = [
+    "How accurate was the model on the 2025-26 season?",
+    "How is the 2026-27 model doing so far, and does it beat the home-court baseline?",
+    "Which 5 teams does the model predict most accurately in 2026-27?",
+    "Which teams does the model struggle with most in 2025-26?",
+    "Who wins the Detroit Pistons at Boston Celtics game on 2026-12-20?",
+    "Why does the model favor the home team in that game?",
+    "How often is the model right when it picks the away team?",
+    "What were the model's most confident wrong picks on Pistons games this season?",
+]
 
 
 class LLM(Protocol):
@@ -60,18 +72,9 @@ class Agent:
         self.llm = llm
         self.history: list[Any] = []
 
-    async def ask(
-        self, question: str, experiment_id: str | None = None, season: str | None = None
-    ) -> str:
-        """Run one user turn: call the LLM, run the tools it requests, repeat until it answers.
-
-        The selection is optional (the CLI has none) and is sent beside the unedited question.
-        """
-        history = list(self.history)
-        if experiment_id and season:
-            selection = {"experiment_id": experiment_id, "season": season}
-            history.append(context_message(f"Selected in the app: {json.dumps(selection)}"))
-        history.append(user_message(question))
+    async def ask(self, question: str) -> str:
+        """Run one user turn: call the LLM, run the tools it requests, repeat until it answers."""
+        history = [*self.history, user_message(question)]
         for _ in range(MAX_LLM_CALLS):
             reply = await self.llm.respond(INSTRUCTIONS, history, self.tools)
             history += reply.items
@@ -85,6 +88,8 @@ class Agent:
     async def _call_tool(self, call: ToolCall) -> str:
         """Run one tool through MCP. Failures become text so the LLM can react to them."""
         print(f"[tool call]   {call.name}({call.arguments})", file=sys.stderr)
+        if call.name not in LLM_TOOLS:
+            return "ERROR: tool not allowed"
         try:
             arguments = json.loads(call.arguments)
             result = await self.session.call_tool(call.name, arguments, TOOL_TIMEOUT)
@@ -100,22 +105,6 @@ class Agent:
             output = f"ERROR: {error}"
         print(f"[tool result] {output[:500]}", file=sys.stderr)
         return output
-
-
-def server_params() -> StdioServerParameters:
-    # The child gets a minimal environment: this setting, but not OPENAI_API_KEY.
-    env = {k: os.environ[k] for k in ("NBA_EXPERIMENTS_DIR",) if k in os.environ}
-    return StdioServerParameters(command=sys.executable, args=["-m", "nba_mcp.server"], env=env)
-
-
-@asynccontextmanager
-async def start_agent(llm: LLM, params: StdioServerParameters | None = None) -> AsyncIterator[Agent]:
-    """Launch the MCP server, discover its tools and yield a ready Agent."""
-    async with stdio_client(params or server_params()) as (read, write):
-        async with ClientSession(read, write) as session:
-            await session.initialize()
-            tools = (await session.list_tools()).tools
-            yield Agent(session, tools, llm)
 
 
 def mcp_url() -> str:
@@ -176,70 +165,13 @@ def call_prediction_tool(name: str, arguments: dict[str, Any] | None = None) -> 
 
 
 def ask_predictions(question: str, history: list[Any], llm: LLM | None = None) -> tuple[str, list[Any]]:
-    """Answer a typed question with the prediction tools: (answer, updated history)."""
+    """Answer a typed question with its two allowed tools: (answer, updated history)."""
     llm = llm or OpenAILLM()
 
     async def work(session: ClientSession) -> tuple[str, list[Any]]:
-        agent = Agent(session, (await session.list_tools()).tools, llm)
+        tools = [t for t in (await session.list_tools()).tools if t.name in LLM_TOOLS]
+        agent = Agent(session, tools, llm)
         agent.history = history
         return await agent.ask(question), agent.history
 
     return _run(work)
-
-
-def ask_once(
-    question: str,
-    experiment_id: str,
-    season: str,
-    history: list[Any],
-    llm: LLM | None = None,
-) -> tuple[str, list[Any]]:
-    """Synchronous entry point for the UI: one turn, returning (answer, updated history).
-
-    The caller keeps the history. Each turn gets its own MCP connection, because a
-    connection belongs to one event loop and Streamlit reruns on different threads.
-    """
-
-    async def turn() -> tuple[str, list[Any]] | LLMError:
-        async with start_agent(llm or OpenAILLM()) as agent:
-            agent.history = history
-            try:
-                return await agent.ask(question, experiment_id, season), agent.history
-            except LLMError as error:
-                return error  # raised here, it would reach the caller as an ExceptionGroup
-
-    result = asyncio.run(turn())
-    if isinstance(result, LLMError):
-        raise result
-    return result
-
-
-async def chat(llm: LLM) -> None:
-    async with start_agent(llm) as agent:
-        # asyncio's own Ctrl-C handler does not interrupt input().
-        signal.signal(signal.SIGINT, signal.default_int_handler)
-        print("Ask about your NBA model. Type 'exit' to quit.")
-        while True:
-            try:
-                question = input("\nYou: ").strip()
-            except (EOFError, KeyboardInterrupt):
-                return
-            if question.lower() in ("exit", "quit"):
-                return
-            if not question:
-                continue
-            try:
-                print(f"\nAgent: {await agent.ask(question)}")
-            except LLMError as error:
-                print(f"\nError: {error}")
-
-
-def main() -> None:
-    try:
-        llm = OpenAILLM()
-    except LLMError as error:
-        sys.exit(str(error))
-    try:
-        asyncio.run(chat(llm))
-    except KeyboardInterrupt:
-        pass

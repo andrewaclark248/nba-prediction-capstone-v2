@@ -37,11 +37,6 @@ def user_message(text: str) -> dict[str, Any]:
     return {"role": "user", "content": text}
 
 
-def context_message(text: str) -> dict[str, Any]:
-    """Information from the app itself rather than typed by the user."""
-    return {"role": "developer", "content": text}
-
-
 def tool_result(call_id: str, output: str) -> dict[str, Any]:
     return {"type": "function_call_output", "call_id": call_id, "output": output}
 

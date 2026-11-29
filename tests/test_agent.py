@@ -1,15 +1,17 @@
-"""Agent wiring: scripted LLM, real MCP server over stdio. Independent of evaluate_season."""
+"""Agent wiring: scripted LLM, the real tools over an in-memory MCP connection."""
 
 import asyncio
 import json
+from types import SimpleNamespace
 
 import pytest
+from mcp.shared.memory import create_connected_server_and_client_session
 
-from nba_mcp.agent import ask_once, server_params, start_agent
+from nba_mcp import agent, server
+from nba_mcp.agent import Agent
 from nba_mcp.llm import LLMError, LLMReply, ToolCall
 
-QUESTION = "How accurate was my model in 2025–26?"
-ARGS = {"experiment_id": "exp-1", "season": "2025-26"}
+QUESTION = "How accurate was the model in 2025–26?"
 
 
 class ScriptedLLM:
@@ -33,136 +35,89 @@ def answer(text):
     return LLMReply(text, [], [{"role": "assistant", "content": text}])
 
 
-def request_tool(call_id, args, name="get_model_evaluation"):
+def request_tool(call_id, args, name="get_validation"):
     call = ToolCall(call_id, name, args if isinstance(args, str) else json.dumps(args))
     item = {"type": "function_call", "call_id": call_id, "name": name, "arguments": call.arguments}
     return LLMReply("", [call], [item])
 
 
-def run(llm, *questions, params=None):
-    async def go():
-        async with start_agent(llm, params) as agent:
-            return [await agent.ask(q) for q in questions], agent
-
-    return asyncio.run(asyncio.wait_for(go(), timeout=20))
+@pytest.fixture(autouse=True)
+def in_memory_server(monkeypatch):
+    monkeypatch.setattr(agent, "prediction_session",
+                        lambda: create_connected_server_and_client_session(server.predictions))
 
 
-@pytest.fixture
-def experiments(tmp_path, monkeypatch):
-    folder = tmp_path / "exp-1"
-    folder.mkdir()
-    (folder / "evaluation_predictions.csv").write_text(
-        "season,game_id,home_win,p_home_network\n2025-26,0022500001,1,0.9\n"
-    )
-    monkeypatch.setenv("NBA_EXPERIMENTS_DIR", str(tmp_path))
-    return tmp_path
+def ask(llm, history=()):
+    return agent.ask_predictions(QUESTION, list(history), llm)
 
 
-def test_tool_result_goes_back_with_matching_call_id(experiments):
-    # Real server and handler; only the scoring function is stubbed, inside the server process.
-    params = server_params()
-    params.args = [
-        "-c",
-        "import nba_mcp.server as s; from nba_mcp.evaluation import SeasonEvaluation as E; "
-        "s.evaluate_season = lambda games, season: E(season, len(games), 77, 0.5); s.main()",
-    ]
-    llm = ScriptedLLM(request_tool("call_abc", ARGS), answer("done"))
-    answers, _ = run(llm, QUESTION, params=params)
+def outputs(request):
+    return {i["call_id"]: i["output"] for i in request if "output" in i}
 
-    assert answers == ["done"]
-    assert [t.name for t in llm.tools] == ["get_model_evaluation"]  # discovered definitions
+
+def test_tool_result_goes_back_with_matching_call_id():
+    llm = ScriptedLLM(request_tool("call_abc", {"season": "2025-26"}), answer("done"))
+    text, history = ask(llm)
+    assert text == "done"
     first, second = llm.requests
     assert first == [{"role": "user", "content": QUESTION}]
-    assert second[1]["type"] == "function_call"
-    assert second[2]["type"] == "function_call_output"
-    assert second[2]["call_id"] == second[1]["call_id"] == "call_abc"
-    assert json.loads(second[2]["output"]) == {
-        "experiment_id": "exp-1",
-        "source_csv": str(experiments / "exp-1" / "evaluation_predictions.csv"),
-        "season": "2025-26",
-        "games_evaluated": 1,
-        "correct_predictions": 77,
-        "accuracy": 0.5,
-    }
+    result = json.loads(outputs(second)["call_abc"])
+    assert result["season"] == "2025-26" and result["summary"]["correct"] == 852
+    assert history == [*second, {"role": "assistant", "content": "done"}]
 
 
-def test_parallel_calls_each_get_their_own_result(experiments):
-    a = request_tool("call_a", ARGS | {"experiment_id": "missing-a"})
-    b = request_tool("call_b", ARGS | {"experiment_id": "missing-b"})
-    both = LLMReply("", a.tool_calls + b.tool_calls, a.items + b.items)
-    llm = ScriptedLLM(both, answer("done"))
-    run(llm, QUESTION)
-
-    outputs = {i["call_id"]: i["output"] for i in llm.requests[1] if "output" in i}
-    assert "missing-a" in outputs["call_a"] and "missing-b" in outputs["call_b"]
+def test_parallel_calls_each_get_their_own_result():
+    a, b = (request_tool(f"call_{s}", {"season": s}) for s in ("2025-26", "2026-27"))
+    llm = ScriptedLLM(LLMReply("", a.tool_calls + b.tool_calls, a.items + b.items), answer("done"))
+    ask(llm)
+    for season in ("2025-26", "2026-27"):
+        assert json.loads(outputs(llm.requests[1])[f"call_{season}"])["season"] == season
 
 
-@pytest.mark.parametrize(
-    "args, expected",
-    [
-        ({"season": "2025-26"}, "experiment_id"),  # missing required argument
-        (ARGS | {"experiment_id": "no-such"}, "no-such"),
-        ("{not json", "ERROR"),
-    ],
-)
-def test_tool_errors_are_returned_to_the_llm(experiments, args, expected):
+def test_the_llm_is_offered_only_the_allowed_tools():
+    llm = ScriptedLLM(answer("hello"))
+    ask(llm)
+    assert {t.name for t in llm.tools} == {"get_validation", "predict_matchup"}
+
+
+@pytest.mark.parametrize("name", ["get_2025_26_results", "get_2026_27_results", "anything_else"])
+def test_other_tools_are_rejected_without_being_called(name):
+    called = []
+
+    async def call_tool(*arguments):
+        called.append(arguments)
+
+    session = SimpleNamespace(call_tool=call_tool)
+    output = asyncio.run(Agent(session, [], None)._call_tool(ToolCall("c", name, "{}")))
+    assert output == "ERROR: tool not allowed" and called == []
+
+
+@pytest.mark.parametrize("args, expected", [
+    ({}, "season"), ({"season": "2019-20"}, "2025-26"), ("{not json", "ERROR")])
+def test_tool_errors_are_returned_to_the_llm(args, expected):
     llm = ScriptedLLM(request_tool("call_1", args), answer("explained"))
-    answers, _ = run(llm, QUESTION)
-
-    assert answers == ["explained"]
-    output = llm.requests[1][-1]["output"]
+    text, _ = ask(llm)
+    assert text == "explained"
+    output = outputs(llm.requests[1])["call_1"]
     assert output.startswith("ERROR:") and expected in output
 
 
-def test_clarifying_question_then_follow_up_keeps_history(experiments):
-    llm = ScriptedLLM(
-        answer("Which experiment_id?"), request_tool("call_1", ARGS), answer("done")
-    )
-    answers, _ = run(llm, QUESTION, "exp-1")
-
-    assert answers == ["Which experiment_id?", "done"]
-    assert [m["content"] for m in llm.requests[1]] == [QUESTION, "Which experiment_id?", "exp-1"]
+def test_follow_up_carries_the_conversation():
+    llm = ScriptedLLM(answer("Which season?"), answer("done"))
+    _, history = ask(llm)
+    ask(llm, history)
+    assert [m["content"] for m in llm.requests[1]] == [QUESTION, "Which season?", QUESTION]
 
 
-def test_failed_turn_leaves_history_usable(experiments):
-    llm = ScriptedLLM(request_tool("call_1", ARGS), LLMError("provider down"))
-
-    async def go():
-        async with start_agent(llm) as agent:
-            with pytest.raises(LLMError, match="provider down"):
-                await agent.ask(QUESTION)
-            return agent.history
-
-    assert asyncio.run(asyncio.wait_for(go(), timeout=20)) == []
-
-
-def test_endless_tool_requests_stop(experiments):
-    llm = ScriptedLLM(*[request_tool(f"call_{i}", "{bad") for i in range(20)])
-
-    async def go():
-        async with start_agent(llm) as agent:
-            with pytest.raises(LLMError, match="No answer after"):
-                await agent.ask(QUESTION)
-
-    asyncio.run(asyncio.wait_for(go(), timeout=20))
-
-
-def test_ask_once_sends_selection_beside_original_question(experiments):
-    llm = ScriptedLLM(request_tool("call_1", ARGS), answer("one"), answer("two"))
-    first, history = ask_once(QUESTION, "exp-1", "2025-26", [], llm)
-    second, _ = ask_once("And then?", "exp-1", "2024-25", history, llm)
-
-    assert (first, second) == ("one", "two")
-    selection, question = llm.requests[0]
-    assert question == {"role": "user", "content": QUESTION}
-    assert selection["role"] == "developer"
-    assert "exp-1" in selection["content"] and "2025-26" in selection["content"]
-    assert llm.requests[2][: len(history)] == history  # follow-up carries the first turn
-    assert "2024-25" in llm.requests[2][-2]["content"]
-
-
-def test_ask_once_raises_plain_llm_error_and_keeps_callers_history(experiments):
+def test_failed_turn_leaves_the_callers_history_alone():
     history = [{"role": "user", "content": "earlier"}]
     with pytest.raises(LLMError, match="provider down"):
-        ask_once(QUESTION, "exp-1", "2025-26", history, ScriptedLLM(LLMError("provider down")))
+        agent.ask_predictions(QUESTION, history, ScriptedLLM(
+            request_tool("call_1", {"season": "2026-27"}), LLMError("provider down")))
     assert history == [{"role": "user", "content": "earlier"}]
+
+
+def test_endless_tool_requests_stop():
+    llm = ScriptedLLM(*[request_tool(f"call_{i}", "{bad") for i in range(20)])
+    with pytest.raises(LLMError, match="No answer after"):
+        ask(llm)
