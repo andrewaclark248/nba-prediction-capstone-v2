@@ -74,24 +74,28 @@ predictions = FastMCP("nba-predictions", log_level="WARNING", stateless_http=Tru
 
 @predictions.tool()
 def get_2025_26_results() -> dict[str, Any]:
-    """Results of the frozen 2025-26 model: trained through 2024-25, then scored on 2025-26.
+    """Results of the 2025-26 season notebook: trained through 2024-25, scored on 2025-26.
 
-    Returns held_out.report (accuracies, log loss, Brier score, baseline, per-class report and
-    confusion matrix), held_out.predictions (every game: teams when known, actual home_win,
-    p_home_network as the home-win probability, whether the pick was correct) and
-    held_out.by_team (games and correct picks per team). Training and validation accuracy
-    describe the training period; only the top-level accuracy describes the season.
+    Returns held_out.report (games_scored, correct, accuracy, log loss, Brier score, the
+    always-pick-home baseline, and the test confusion_matrix and classification_report),
+    held_out.predictions (every game: game_id, teams, actual home_win, p_home_network as the
+    home-win probability, p_home_baseline, whether the pick was correct) and held_out.by_team
+    (games and correct picks per team). report.splits has training (every earlier regular-season
+    game) and evaluation (the season's regular-season games), each with its dates, games,
+    accuracy, log loss, Brier score, confusion matrix and per-class report; only evaluation and
+    the top-level accuracy describe the season. There is no validation group. loaded_from says whether the games came from the
+    model store or the local cache. Loading trains nothing.
     """
     return {"season": "2025-26", "held_out": report.load_report("2025-26", "held_out")}
 
 
 @predictions.tool()
 def get_2026_27_results() -> dict[str, Any]:
-    """Backtest of the 2026-27 model: this season's finished games, scored after the fact.
+    """2026-27 season to date: completed games only, scored by the 2026-27 season notebook's model.
 
     The model was trained before the season. `backtest` has report, predictions and by_team in
-    the same form as get_2025_26_results. If its status is "unavailable" there is no season
-    accuracy; give its reason.
+    the same form as get_2025_26_results; report.latest_game_date is the last game included. If its
+    status is "unavailable" there is no season accuracy; give its reason.
     """
     return {"season": "2026-27", "backtest": report.load_report("2026-27", "backtest")}
 
