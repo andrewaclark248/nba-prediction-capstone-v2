@@ -77,9 +77,9 @@ def package(tmp_path_factory):
 
 @pytest.fixture
 def stored_model(data, package):
-    """The package in the model store, named by the season's saved report."""
+    """The package in the model store, named in models/2026-27.json."""
     packaging.publish(package, f"2026-27/{VERSION}")
-    seed_report("2026-27", "backtest", game_table([], "2026-27"))
+    report.save_trained_model("2026-27", MODEL)
     return data
 
 
@@ -204,9 +204,10 @@ def test_1_2025_26_report_success(app, requests_made):
     rerun_every_way(app)  # the report stays on screen, with no second request
     assert requests_made == [("get_2025_26_results", None)]
 
-    assert metric(app)["Internal validation accuracy"] == "60.00%"
-    assert metric(app)["Held-out season accuracy"] == "75.00%"
-    assert metric(app)["Held-out season correct picks"] == "3 / 4"
+    assert metric(app)["Training accuracy"] == "65.00%"
+    assert metric(app)["2025–26 regular-season accuracy"] == "75.00%"
+    assert metric(app)["Correct picks"] == "3" and metric(app)["Games scored"] == "4"
+    assert metric(app)["Always-pick-home baseline"] == "50.00%"
 
     games = app.dataframe[0].value
     assert list(games["game_id"]) == ["0022500001", "0022500002", "0022500003", "0022500004"]
@@ -229,25 +230,24 @@ def test_2_2025_26_report_failure(app, data):
     shutil.rmtree(data / "models" / "reports" / "2025-26")
     click(app, "2025–26 season report")
 
-    assert "The 2025–26 held-out season report is unavailable." in text(app)
+    assert "The 2025–26 report is unavailable." in text(app)
     assert not app.metric and not app.table and not app.dataframe
 
 
 # --- 2026-27 report -----------------------------------------------------------------------
 
 
-def test_3_2026_27_report_success(app, data, requests_made, monkeypatch):
+def test_3_2026_27_report_success(app, data, requests_made):
     ids = ["0022600001", "0022600002", "0022600003"]
-    player_rows([LAST_SEASON, *((g, f"2026-10-2{day}", "2026-27", won) for day, (g, won) in enumerate(
-        zip(ids, [1, 0, 0], strict=True)))]).to_parquet(data / "players.parquet")
-    seed_backtest(monkeypatch, [0.7, 0.2, 0.6])
+    seed_report("2026-27", "backtest", game_table(list(zip(ids, [1, 0, 0], [0.7, 0.2, 0.6], strict=True)),
+                                                  "2026-27"))
     click(app, "2026–27 season report")
     rerun_every_way(app)
     assert requests_made == [("get_2026_27_results", None)]
     assert set(agent.call_prediction_tool("get_2026_27_results")) == {"season", "backtest"}
 
-    assert metric(app)["Backtest accuracy"] == "66.67%"
-    assert metric(app)["Backtest correct picks"] == "2 / 3"
+    assert metric(app)["2026–27 season-to-date accuracy"] == "66.67%"
+    assert metric(app)["Correct picks"] == "2" and metric(app)["Games scored"] == "3"
     [games] = (d.value for d in app.dataframe)
     assert list(games["game_id"]) == ids and list(games["p_home_network"]) == [0.7, 0.2, 0.6]
 
@@ -257,15 +257,69 @@ def test_3_2026_27_report_success(app, data, requests_made, monkeypatch):
     assert per_class.loc["Home win"].astype(str).to_list() == ["0.5000", "1.0000", "0.6667", "1"]
 
 
-def test_4_2026_27_report_failure(app, data, monkeypatch):
-    player_rows([LAST_SEASON]).to_parquet(data / "players.parquet")
-    seed_backtest(monkeypatch)
+def test_4_2026_27_report_failure(app, data):
+    seed_report("2026-27", "backtest", game_table([], "2026-27"), "No 2026-27 games have finished.")
     click(app, "2026–27 season report")
 
-    assert metric(app)["Internal validation accuracy"] == "60.00%"
-    assert "Backtest accuracy" not in metric(app)
-    assert "Backtest accuracy is unavailable. No 2026-27 games have finished." in text(app)
+    assert metric(app)["Training accuracy"] == "65.00%"
+    assert "2026–27 season-to-date accuracy" not in metric(app)
+    assert "2026–27 season-to-date accuracy is unavailable. No 2026-27 games have finished." in text(app)
     assert not app.table and not app.dataframe
+
+
+def test_evaluating_leaves_the_season_reports_alone(data, monkeypatch):
+    """Only the season notebooks publish reports; nba-evaluate logs to MLflow."""
+    player_rows([LAST_SEASON, ("0022600001", "2026-10-21", "2026-27", 1)]).to_parquet(data / "players.parquet")
+    seed_backtest(monkeypatch, [0.7])
+    assert report.read_report("2026-27", "backtest") is None
+    assert not (data / "models" / "reports").exists()
+
+
+GROUP = {"games": 4, "first_game_date": "2025-10-21", "latest_game_date": "2026-04-12", "correct": 3,
+         "accuracy": 0.75, "log_loss": 0.5, "brier": 0.2, "home_win_rate": 0.5,
+         "confusion_matrix": {"labels": report.CLASS_LABELS, "rows": "Actual", "columns": "Predicted",
+                              "counts": [[1, 1], [0, 2]]},
+         "classification_report": report.classification_rows([[1, 1], [0, 2]])}
+
+
+def test_training_and_evaluation_are_shown_with_their_own_matrices(data):
+    table_ = game_table([("0022500001", 0, 0.30), ("0022500002", 0, 0.70),
+                         ("0022500003", 1, 0.80), ("0022500004", 1, 0.50)], "2025-26")
+    built = report.build_report(
+        season="2025-26", run_id="run-1", model_version=VERSION, training_cutoff="2025-04-13",
+        evaluation_type="held_out", training=TRAINING, baseline_training=BASELINE_TRAINING,
+        predictions=table_)
+    built |= {"first_game_date": "2025-10-21", "latest_game_date": "2026-04-12",
+              "splits": {"training": {**GROUP, "games": 10, "correct": 6, "accuracy": 0.6,
+                                      "first_game_date": "2015-10-27", "latest_game_date": "2025-04-13",
+                                      "home_win_rate": 0.56,
+                                      "confusion_matrix": {**GROUP["confusion_matrix"],
+                                                           "counts": [[2, 3], [1, 4]]}},
+                         "evaluation": GROUP},
+              "source": {"notebook": "notebooks/nba_win_prediction_2025_26.ipynb", "feature_count": 91,
+                         "epochs": 8}}
+    report.save_report(built, table_)
+    script = """
+from nba_mcp import report
+from nba_mcp.display import show_2025_26
+show_2025_26({"held_out": report.load_report("2025-26", "held_out")})
+"""
+    app = AppTest.from_string(script).run()
+    assert not app.exception
+    groups = table(app, "Dates")
+    assert list(groups.index) == ["Training", "Regular-season evaluation"]
+    assert groups.loc["Training"].to_list() == ["2015-10-27 to 2025-04-13", "10", "6", "60.00%", "56.00%",
+                                                "0.5000", "0.2000"]
+    assert groups.loc["Regular-season evaluation", "Always pick home"] == "50.00%"
+    matrices = [t.value for t in app.table if "Predicted: Away win" in t.value.columns]
+    assert [m.to_numpy().tolist() for m in matrices] == [[[2, 3], [1, 4]], [[1, 1], [0, 2]]]
+    assert sum("classification report" in m.value for m in app.markdown) == 2
+    assert {m.label: m.value for m in app.metric} == {
+        "2025–26 regular-season accuracy": "75.00%", "Correct picks": "3", "Games scored": "4",
+        "Always-pick-home baseline": "50.00%"}
+    assert "2025-10-21 through 2026-04-12" in text(app) and "fixed 8 epochs" in text(app)
+    assert "alidation" not in " ".join(str(t.value.index.name) + " ".join(t.value.index.astype(str))
+                                       for t in app.table)
 
 
 # --- Predict matchup ----------------------------------------------------------------------
@@ -463,7 +517,7 @@ def test_7_ask_success(app, openai_client, requests_made):
     openai_client.steps += [
         ("", [("call_a", "get_validation", '{"season": "2025-26"}'),
               ("call_b", "get_validation", '{"season": "2026-27"}')]),
-        ("852 of 1,230 last season; 92 of 139 so far this season.", []),
+        ("856 of 1,230 last season; 215 of 329 so far this season.", []),
     ]
     app.text_area(key="question").set_value(question).run()
     assert openai_client.requests == []  # typing sends nothing
@@ -477,9 +531,9 @@ def test_7_ask_success(app, openai_client, requests_made):
     outputs = {i["call_id"]: json.loads(i["output"]) for i in second["input"]
                if isinstance(i, dict) and i.get("type") == "function_call_output"}
     assert set(outputs) == {"call_a", "call_b"}
-    assert outputs["call_a"]["summary"]["correct"] == 852
-    assert outputs["call_b"]["summary"]["correct"] == 92
-    assert "852 of 1,230 last season; 92 of 139 so far this season." in text(app)
+    assert outputs["call_a"]["summary"]["correct"] == 856
+    assert outputs["call_b"]["summary"]["correct"] == 215
+    assert "856 of 1,230 last season; 215 of 329 so far this season." in text(app)
 
 
 def test_8_ask_failure(app, openai_client):

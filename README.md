@@ -16,7 +16,7 @@ To run without AWS: `NBA_MODEL_STORE=data/model-store scripts/start_local.sh`. O
 
 ```bash
 uv sync
-mkdir -p data && cp ~/Downloads/all_combined\ \(21\).parquet data/   # read-only input
+mkdir -p data && cp ~/Downloads/all_combined-final.parquet data/   # read-only input
 uv run nba-train                                 # once; --retrain trains and publishes both again
 uv run nba-mcp-http                              # loads the 2026-27 model: http://127.0.0.1:8010/mcp
 export OPENAI_API_KEY=... OPENAI_MODEL=...       # only "Ask" needs these
@@ -52,7 +52,7 @@ The tools are in `server.py`. At startup it downloads the model package if it is
 | `jobs/training.py` | `nba-train` and `nba-evaluate` |
 | `jobs/build_validation.py` | Exports the saved predictions to `jobs/validation/` |
 | `jobs/load_cross_validation.py` | Adds the sliding-window results to the saved reports |
-| `jobs/features.py` | Builds the 91 pregame features, one row per game, from the player rows |
+| `jobs/features.py` | Builds the 105 pregame features, one row per game, from the player rows |
 | `modeling.py` | The notebook's model code |
 | `packaging.py` | Builds, uploads and downloads the MLflow package |
 | `inference.py` | Copied into the MLflow package: feature order, scaling, network |
@@ -67,7 +67,7 @@ looks up, to OpenAI. To try the sample and out-of-scope questions: `uv run pytho
 
 | Variable | Default | Contents |
 |---|---|---|
-| `NBA_SOURCE_PATH` | `data/all_combined (21).parquet` | Finished games: one row per player per game |
+| `NBA_SOURCE_PATH` | `data/all_combined-final.parquet` | Finished games: one row per player per game |
 | `NBA_SCHEDULE_PATH` | `data/schedule_2026_27.csv` | Written by `scripts/build_schedule.py` |
 | `NBA_GAMES_PATH` | `data/games.csv` | Teams for past games (optional) |
 | `NBA_MODEL_STORE` | `s3://nba-capstone-trained-models` | Model packages and reports: S3 or a local folder |
@@ -93,7 +93,7 @@ in the source; the app warns when that is more than 7 days before the game.
 
 ## Notebooks
 
-`notebooks/` has the original and one notebook per season. Place `all_combined (21).parquet` beside a
+`notebooks/` has the original and one notebook per season. Place `all_combined-final.parquet` beside a
 notebook to run it. To rebuild them:
 
 ```bash

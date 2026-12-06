@@ -38,7 +38,14 @@ PREGAME_FEATURES = [
     "home_rotation_minutes_share_l10", "away_rotation_minutes_share_l10",
     "home_top_scorer_pts_l10", "away_top_scorer_pts_l10", "home_rotation_health",
     "away_rotation_health", "home_rotation_health_low", "away_rotation_health_low",
-    "home_health_report_available", "away_health_report_available", "diff_elo"
+    "home_health_report_available", "away_health_report_available", "diff_elo",
+    "home_strategy_pace_and_space", "away_strategy_pace_and_space",
+    "home_strategy_three_point_heavy", "away_strategy_three_point_heavy",
+    "home_strategy_paint_attack", "away_strategy_paint_attack",
+    "home_strategy_crash_the_glass", "away_strategy_crash_the_glass",
+    "home_strategy_grind_it_out", "away_strategy_grind_it_out",
+    "home_strategy_ball_movement", "away_strategy_ball_movement",
+    "home_strategy_available", "away_strategy_available",
 ]
 
 SEED = 0

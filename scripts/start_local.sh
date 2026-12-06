@@ -15,7 +15,7 @@ case "${NBA_MODEL_STORE:-s3://}" in
   # Separate state, so local runs never mix with models published to S3.
   *) export NBA_STATE_DIR="${NBA_STATE_DIR:-$PWD/data/state-local}" ;;
 esac
-export NBA_SOURCE_PATH="${NBA_SOURCE_PATH:-$PWD/data/all_combined (21).parquet}"
+export NBA_SOURCE_PATH="${NBA_SOURCE_PATH:-$PWD/data/all_combined-final.parquet}"
 export NBA_GAMES_PATH="${NBA_GAMES_PATH:-$PWD/data/games.csv}"
 APP_PORT="${NBA_APP_PORT:-8501}"
 MCP_PORT="${NBA_MCP_PORT:-8010}"
@@ -31,7 +31,7 @@ done
 # --- data (copied once; nothing is overwritten) ---
 mkdir -p data "$LOGS"
 if [ ! -f "$NBA_SOURCE_PATH" ]; then
-  source="$HOME/Downloads/all_combined (21).parquet"
+  source="$HOME/Downloads/all_combined-final.parquet"
   [ -f "$source" ] || fail "$NBA_SOURCE_PATH not found. Set NBA_SOURCE_PATH to the player-level file."
   echo "Copying $source"
   cp "$source" "$NBA_SOURCE_PATH"

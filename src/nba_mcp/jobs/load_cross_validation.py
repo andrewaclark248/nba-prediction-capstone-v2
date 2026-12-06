@@ -2,20 +2,18 @@
 
     uv run python -m nba_mcp.jobs.load_cross_validation
 
-Adds only `cross_validation` to each report. Rerun it after `nba-evaluate` or `nba-train --retrain`:
-they save a new report without it.
+Adds only `cross_validation` to each report. `jobs/publish_reports.py` includes it already, so this
+is needed only after rerunning the sliding-window notebooks without republishing.
 """
 
 import json
 import math
 import sys
 
-import boto3
-
 from nba_mcp import report
 from nba_mcp.schedule import REPO_ROOT
 
-REPORTS = {"2025-26": "held_out", "2026-27": "backtest"}
+REPORTS = report.REPORT_KINDS
 SCHEMES = ("sliding", "all_prior")
 METRICS = ("accuracy", "log_loss", "brier")
 FOLD_FIELDS = {"scheme", "validation_season", "train_seasons", "train_games", "val_games", *METRICS,
@@ -70,17 +68,18 @@ def read_results(season: str) -> dict:
 
 def add_to_report(season: str, results: dict) -> None:
     """Save the report again with `cross_validation`; every other field keeps its value."""
-    saved = report.read_report(season, REPORTS[season])
-    if saved is None:
+    kind = REPORTS[season]
+    artifacts = report.read_artifacts(season, kind)
+    if artifacts is None:
         sys.exit(f"No {season} report is saved in {report.model_store()}.")
-    saved["report"]["cross_validation"] = results
-    body = json.dumps(saved).encode()
-    store, path = report.model_store(), f"reports/{season}/{REPORTS[season]}.json"
-    if store.startswith("s3://"):
-        boto3.client("s3").put_object(**report._s3(store, path), Body=body, ContentType="application/json")
-    else:
-        report._file(store, path).write_bytes(body)
-    print(f"{season}: added cross_validation to {path} in {store}")
+    report_body, predictions_body, _ = artifacts
+    saved = json.loads(report_body)
+    saved["cross_validation"] = results
+    body = json.dumps(saved, indent=2, allow_nan=False).encode()
+    name = f"{report.report_folder(season, kind)}/{report.REPORT_FILE}"
+    report.store_put(name, body, "application/json")
+    report.write_cache(season, kind, body, predictions_body)
+    print(f"{season}: added cross_validation to {name} in {report.model_store()}")
 
 
 def main() -> None:
