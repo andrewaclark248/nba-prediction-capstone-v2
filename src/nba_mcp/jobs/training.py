@@ -1,7 +1,9 @@
-"""Train the two season models (`nba-train`), and score 2026-27 games (`nba-evaluate`).
+"""Train the two season model packages (`nba-train`), and score 2026-27 games (`nba-evaluate`).
 
 Both only read the player-level source. `features` turns it into one row per game, and
-`modeling.prepare_games` makes the notebook's checks.
+`modeling.prepare_games` makes the notebook's checks. Their evaluations go to each model's
+MLflow run only: the app's season reports come from the season notebooks
+(`scripts/run_season_notebooks.py`, then `jobs/publish_reports.py`).
 """
 
 import argparse
@@ -20,7 +22,7 @@ from nba_mcp import modeling, packaging, report, schedule
 from nba_mcp.jobs import features
 from nba_mcp.schedule import REPO_ROOT
 
-SOURCE_NAME = "all_combined (21).parquet"
+SOURCE_NAME = "all_combined-final.parquet"
 
 
 def source_path() -> Path:
@@ -98,6 +100,7 @@ def train(season: str, games: pd.DataFrame) -> tuple[dict, pd.DataFrame]:
         model = {"version": version, "run_id": run.info.run_id, "training_cutoff": cutoff,
                  "training": report.training_metrics(network_row, splits),
                  "baseline_training": report.training_metrics(baseline_row, splits)}
+        report.save_trained_model(season, model)
     print(f"{season}: {len(training):,} training games, of which {len(splits['validation']):,} are "
           f"validation games · validation accuracy {model['training']['validation_accuracy']:.2%}")
     return model, game_predictions(held_out, version)
@@ -111,13 +114,13 @@ def game_predictions(games: pd.DataFrame, version: str) -> pd.DataFrame:
         game_date=predictions["game_date"].dt.date.astype(str), model_version=version))
 
 
-def save_report(model: dict, season: str, kind: str, predictions: pd.DataFrame, reason=None) -> None:
-    """Build one report, save it for the app, and log the same report to the model's MLflow run."""
+def log_report(model: dict, season: str, kind: str, predictions: pd.DataFrame, reason=None) -> None:
+    """Build one evaluation and log it to the model's MLflow run. The app's reports are unchanged."""
     built = report.build_report(
         season=season, run_id=model["run_id"], model_version=model["version"],
         training_cutoff=model["training_cutoff"], evaluation_type=kind, training=model["training"],
         baseline_training=model["baseline_training"], predictions=predictions, unavailable_reason=reason)
-    saved = report.save_report(built, predictions)
+    saved = {"status": built["status"], "reason": built["unavailable_reason"], "report": built}
     set_tracking()
     client, run = mlflow.MlflowClient(), model["run_id"]
     client.log_dict(run, saved, f"{kind}/report.json")
@@ -141,18 +144,19 @@ def evaluate_2026_27(games: pd.DataFrame, model: dict) -> None:
             output = packaging.load_predictor(path)(finished)
         scored["p_home_network"] = output["home_win_probability"].to_numpy(float)
         scored["p_home_baseline"] = output["baseline_probability"].to_numpy(float)
-    save_report(model, "2026-27", "backtest", game_predictions(scored, model["version"]),
-                "No 2026-27 games have finished.")
+    log_report(model, "2026-27", "backtest", game_predictions(scored, model["version"]),
+               "No 2026-27 games have finished.")
+    print(f"Logged the 2026-27 backtest of {model['version']} to MLflow run {model['run_id']}.")
 
 
 def train_models(retrain: bool) -> None:
-    """Train each model that has no saved report yet, or both again."""
+    """Train each model that has not been trained yet, or both again."""
     games = load_games()
     if not retrain and report.trained_model("2025-26"):
         print("2025-26 is already trained; keeping it.")
     else:
         model, predictions = train("2025-26", games)
-        save_report(model, "2025-26", "held_out", predictions)
+        log_report(model, "2025-26", "held_out", predictions)
     if not retrain and report.trained_model("2026-27"):
         print("2026-27 is already trained; keeping it.")
     else:

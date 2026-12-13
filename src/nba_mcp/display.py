@@ -16,46 +16,90 @@ def number(value):
     return "—" if value is None else f"{value:.4f}"
 
 
-def show_report(report, predictions, season_label):
-    """One saved report. Every number comes from the report or the recorded predictions."""
-    training, baseline = report["training"], report["baseline"]
-    left, right = st.columns(2)
-    left.metric("Full training accuracy", percent(training["full_training_accuracy"]))
-    right.metric("Internal validation accuracy", percent(training["validation_accuracy"]))
-    st.caption(f"Model {report['model_version']} · trained through {report['training_cutoff']} "
-               f"· run {report['run_id']}")
-    if report["status"] != "available":
-        st.warning(f"{season_label} accuracy is unavailable. {report['unavailable_reason']}")
-        return
+def count(value):
+    return "—" if value is None else f"{value:,}"
 
-    left, right = st.columns(2)
-    left.metric(f"{season_label} accuracy", percent(report["accuracy"]))
-    right.metric(f"{season_label} correct picks", f"{report['correct']} / {report['games_scored']}")
-    st.write("**Compared with the home court baseline**")
-    st.table(pd.DataFrame([
-        {"Model": name, "Accuracy": percent(r["accuracy"]), "Correct": r["correct"],
-         "Log loss": number(r["log_loss"]), "Brier score": number(r["brier"]),
-         "Full training accuracy": percent(t["full_training_accuracy"]),
-         "Validation accuracy": percent(t["validation_accuracy"])}
-        for name, r, t in (("PyTorch", report, training),
-                           ("Home court baseline", baseline, baseline["training"]))
-    ]).set_index("Model"))
 
-    st.write("**Classification report**")
+GROUP_LABELS = {"training": "Training", "evaluation": "Regular-season evaluation"}
+
+
+def show_matrix_and_classes(matrix, classes, label):
+    """One group's confusion matrix and per-class precision, recall, F1 and support."""
+    st.write(f"**{label}: confusion matrix** (rows: actual outcome, columns: predicted outcome)")
+    st.table(pd.DataFrame(
+        matrix["counts"],
+        index=[f"{matrix['rows']}: {name}" for name in matrix["labels"]],
+        columns=[f"{matrix['columns']}: {name}" for name in matrix["labels"]],
+    ))
+    st.write(f"**{label}: classification report**")
     st.table(pd.DataFrame([
         {"Class": r["class"], "Precision": number(r["precision"]), "Recall": number(r["recall"]),
          "F1": number(r["f1"]), "Support": r["support"]}
-        for r in report["classification_report"]
+        for r in classes
     ]).set_index("Class"))
 
-    matrix = report["confusion_matrix"]
-    st.write("**Confusion matrix** (rows: actual outcome, columns: predicted outcome)")
-    st.table(pd.DataFrame(
-        matrix["counts"],
-        index=[f"{matrix['rows']}: {label}" for label in matrix["labels"]],
-        columns=[f"{matrix['columns']}: {label}" for label in matrix["labels"]],
-    ))
-    st.write("**Game predictions**")
+
+def show_groups(report):
+    """The two groups: every training game, and the season's regular-season games."""
+    groups = {name: report["splits"][name] for name in GROUP_LABELS if name in report["splits"]}
+    st.write("**Training and regular-season evaluation**")
+    st.table(pd.DataFrame([
+        {"Group": GROUP_LABELS[name], "Dates": f"{g['first_game_date']} to {g['latest_game_date']}"
+         if g["games"] else "—", "Games": count(g["games"]), "Correct": count(g["correct"]),
+         "Accuracy": percent(g["accuracy"]), "Always pick home": percent(g.get("home_win_rate")),
+         "Log loss": number(g["log_loss"]), "Brier score": number(g["brier"])}
+        for name, g in groups.items()
+    ]).set_index("Group"))
+    source = report.get("source") or {}
+    epochs = source.get("epochs")
+    st.caption("The model trains on every eligible regular-season game of earlier seasons"
+               + (f", for a fixed {epochs} epochs chosen before this season" if epochs else "")
+               + ". No game of the evaluated season is used in training or in choosing the epochs.")
+    for name, g in groups.items():
+        if g["games"]:
+            show_matrix_and_classes(g["confusion_matrix"], g["classification_report"], GROUP_LABELS[name])
+
+
+def show_report(report, predictions, headline):
+    """One saved report. Every number comes from the report or the recorded predictions."""
+    training, baseline = report["training"], report["baseline"]
+    source = report.get("source")
+    if source:
+        epochs = f"{source['epochs']} epochs" if "epochs" in source else f"epoch {source.get('best_epoch')}"
+        st.caption(f"From {source['notebook']} · run {report['run_id']} · {source['feature_count']} features "
+                   f"· trained through {report['training_cutoff']} · {epochs}")
+    else:
+        st.caption(f"Model {report['model_version']} · trained through {report['training_cutoff']} "
+                   f"· run {report['run_id']}")
+    if report["status"] != "available":
+        st.metric("Training accuracy", percent(training["full_training_accuracy"]))
+        st.warning(f"{headline} is unavailable. {report['unavailable_reason']}")
+        return
+
+    if report.get("latest_game_date"):
+        st.write(f"**Dates covered:** {report['first_game_date']} through {report['latest_game_date']} "
+                 f"({report['games_scored']:,} completed regular-season games)")
+    columns = st.columns(4)
+    columns[0].metric(headline, percent(report["accuracy"]))
+    columns[1].metric("Correct picks", f"{report['correct']:,}")
+    columns[2].metric("Games scored", f"{report['games_scored']:,}")
+    columns[3].metric("Always-pick-home baseline", percent(baseline["accuracy"]))
+
+    st.write("**Evaluation games: model compared with always picking the home team**")
+    st.table(pd.DataFrame([
+        {"Model": name, "Games": report["games_scored"], "Correct": r["correct"],
+         "Accuracy": percent(r["accuracy"]), "Log loss": number(r["log_loss"]),
+         "Brier score": number(r["brier"])}
+        for name, r in (("PyTorch network", report), ("Always pick home", baseline))
+    ]).set_index("Model"))
+
+    if report.get("splits"):
+        show_groups(report)
+    else:  # a report saved without groups: only the evaluation matrix
+        st.metric("Training accuracy", percent(training["full_training_accuracy"]))
+        show_matrix_and_classes(report["confusion_matrix"], report["classification_report"],
+                                "Regular-season evaluation")
+    st.write("**Game predictions** (evaluation games)")
     st.dataframe(pd.DataFrame(predictions["rows"], columns=predictions["columns"]), hide_index=True)
 
 
@@ -83,23 +127,25 @@ def show_cross_validation(report, season):
     st.caption("Each fold trains only on seasons before its validation season. The report season is never used.")
 
 
-def show_section(section, season, season_label):
+def show_section(section, season, headline):
     if section["report"] is None:
-        st.warning(f"The {season} {season_label.lower()} report is unavailable. {section['reason']}")
+        st.warning(f"The {season} report is unavailable. {section['reason']}")
     else:
-        show_report(section["report"], section["predictions"], season_label)
+        show_report(section["report"], section["predictions"], headline)
         show_cross_validation(section["report"], season)
 
 
 def show_2025_26(result):
     st.subheader("2025–26 season report")
-    show_section(result["held_out"], "2025–26", "Held-out season")
+    st.caption("Every 2025–26 regular-season game, scored by a model trained on earlier seasons.")
+    show_section(result["held_out"], "2025–26", "2025–26 regular-season accuracy")
 
 
 def show_2026_27(result):
     st.subheader("2026–27 season report")
-    st.caption("Backtest: finished games, scored after they were played by the preseason model.")
-    show_section(result["backtest"], "2026–27", "Backtest")
+    st.caption("Season to date: completed 2026–27 regular-season games, scored by a model trained on "
+               "earlier seasons.")
+    show_section(result["backtest"], "2026–27", "2026–27 season-to-date accuracy")
 
 
 def show_matchup(game):

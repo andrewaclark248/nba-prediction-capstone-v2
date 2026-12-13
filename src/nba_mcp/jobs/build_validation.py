@@ -2,7 +2,7 @@
 
     uv run python -m nba_mcp.jobs.build_validation
 
-Trains nothing and loads no model. Rerun it after `nba-evaluate` updates the 2026-27 backtest.
+Trains nothing and loads no model. `jobs/publish_reports.py` runs it after publishing reports.
 """
 
 import sys
@@ -14,7 +14,7 @@ from nba_mcp import report
 from nba_mcp.jobs.training import source_path
 
 FOLDER = Path(__file__).parent / "validation"
-REPORTS = {"2025-26": "held_out", "2026-27": "backtest"}
+REPORTS = report.REPORT_KINDS
 TEAM_COLUMNS = ["home_team_id", "away_team_id", "home_tricode", "away_tricode"]
 COLUMNS = ["game_id", "game_date", "home_team_id", "away_team_id", "home_team", "away_team",
            "predicted_winner", "actual_winner", "correct", "home_win_probability"]

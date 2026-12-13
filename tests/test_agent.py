@@ -62,7 +62,7 @@ def test_tool_result_goes_back_with_matching_call_id():
     first, second = llm.requests
     assert first == [{"role": "user", "content": QUESTION}]
     result = json.loads(outputs(second)["call_abc"])
-    assert result["season"] == "2025-26" and result["summary"]["correct"] == 852
+    assert result["season"] == "2025-26" and result["summary"]["correct"] == 856
     assert history == [*second, {"role": "assistant", "content": "done"}]
 
 

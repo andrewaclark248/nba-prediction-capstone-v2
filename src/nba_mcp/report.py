@@ -1,4 +1,5 @@
-"""Season reports: built when a model is evaluated, saved to the model store, loaded for the app.
+"""Season reports: built from the season notebooks' outputs, saved to the model store and a local
+cache, loaded for the app (`jobs/publish_reports.py` publishes them).
 
 Loading a report never trains or calls a model. The season notebooks carry copies of
 `classification_rows`, `confusion_matrix`, `build_report` and `training_metrics`
@@ -6,6 +7,8 @@ Loading a report never trains or calls a model. The season notebooks carry copie
 notebook's `metrics`.
 """
 
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -114,6 +117,17 @@ def _table(frame: pd.DataFrame) -> dict:
 
 
 # --- saving and loading ---------------------------------------------------------------------
+#
+# Each season's report is two artifacts, in the model store and in a local cache:
+#   <store>/reports/<season>/<kind>/report.json                  the report, with predictions.sha256
+#   <store>/reports/<season>/<kind>/evaluation_predictions.csv   one row per scored game
+#   <NBA_STATE_DIR>/reports/<season>/<kind>/...                  the same two files
+# REPORT_KINDS lists the reports the app shows. The trained models the server loads are named
+# separately, in <store>/models/<season>.json.
+
+REPORT_KINDS = {"2025-26": "held_out", "2026-27": "backtest"}
+REPORT_FILE, PREDICTIONS_FILE = "report.json", "evaluation_predictions.csv"
+REQUIRED_COLUMNS = ["game_id", "home_win", "p_home_network", "p_home_baseline"]
 
 
 class StoreError(Exception):
@@ -121,7 +135,7 @@ class StoreError(Exception):
 
 
 def state_dir() -> Path:
-    """Local files: the model's copy and the MLflow database."""
+    """Local files: the model's copy, the report cache and the MLflow database."""
     return Path(os.environ.get("NBA_STATE_DIR", REPO_ROOT / "data" / "state"))
 
 
@@ -140,42 +154,176 @@ def _file(store: str, name: str) -> Path:
     return Path(url2pathname(urlparse(store).path), name)
 
 
-def save_report(report: dict, predictions: pd.DataFrame) -> dict:
-    """Save one report with its game predictions, in the form the MCP tools return."""
-    saved = {"status": report["status"], "reason": report["unavailable_reason"], "report": report,
-             "predictions": _table(predictions),
-             "by_team": team_records(predictions) if len(predictions) else []}
-    body = json.dumps(saved, default=lambda value: value.item())
-    store, name = model_store(), f"reports/{report['season']}/{report['evaluation_type']}.json"
-    if store.startswith("s3://"):
-        boto3.client("s3").put_object(**_s3(store, name), Body=body.encode(),
-                                      ContentType="application/json")
-    else:
-        path = _file(store, name)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(body)
-    return saved
+_STORE_ERRORS = (OSError, botocore.exceptions.BotoCoreError, botocore.exceptions.ClientError)
 
 
-def read_report(season: str, kind: str) -> dict | None:
-    """A saved report, or None if it has not been saved. Kinds: held_out, backtest."""
-    store, name = model_store(), f"reports/{season}/{kind}.json"
+def store_get(name: str) -> bytes | None:
+    """One object of the model store, or None if it is not there."""
+    store = model_store()
     try:
         if store.startswith("s3://"):
             client = boto3.client("s3")
             try:
-                body = client.get_object(**_s3(store, name))["Body"].read()
+                return client.get_object(**_s3(store, name))["Body"].read()
             except client.exceptions.NoSuchKey:
                 return None
-        else:
-            path = _file(store, name)
-            if not path.is_file():
-                return None
-            body = path.read_bytes()
-        return json.loads(body)
-    except (OSError, ValueError, botocore.exceptions.BotoCoreError,
-            botocore.exceptions.ClientError) as error:
+        path = _file(store, name)
+        return path.read_bytes() if path.is_file() else None
+    except _STORE_ERRORS as error:
         raise StoreError(f"Could not read {name} from {store}: {error}") from error
+
+
+def store_put(name: str, body: bytes, content_type: str) -> None:
+    store = model_store()
+    if store.startswith("s3://"):
+        boto3.client("s3").put_object(**_s3(store, name), Body=body, ContentType=content_type)
+    else:
+        path = _file(store, name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(body)
+
+
+def store_list(prefix: str) -> list[str]:
+    """Names of every object under a prefix, relative to the store."""
+    store = model_store()
+    if store.startswith("s3://"):
+        location = _s3(store, prefix)
+        root = location["Key"][: len(location["Key"]) - len(prefix)]
+        pages = boto3.client("s3").get_paginator("list_objects_v2").paginate(
+            Bucket=location["Bucket"], Prefix=location["Key"])
+        return sorted(item["Key"][len(root):] for page in pages for item in page.get("Contents", []))
+    base, folder = _file(store, ""), _file(store, prefix)
+    return sorted(str(p.relative_to(base)) for p in folder.rglob("*") if p.is_file()) if folder.is_dir() else []
+
+
+def store_delete(name: str) -> None:
+    store = model_store()
+    if store.startswith("s3://"):
+        boto3.client("s3").delete_object(**_s3(store, name))
+    else:
+        _file(store, name).unlink(missing_ok=True)
+
+
+def report_folder(season: str, kind: str) -> str:
+    return f"reports/{season}/{kind}"
+
+
+def cache_folder(season: str, kind: str) -> Path:
+    return state_dir() / "reports" / season / kind
+
+
+def _sha256(body: bytes) -> str:
+    return hashlib.sha256(body).hexdigest()
+
+
+def _write_atomically(path: Path, body: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_name(f".{path.name}.partial")
+    partial.write_bytes(body)
+    partial.replace(path)
+
+
+def write_cache(season: str, kind: str, report_body: bytes, predictions_body: bytes) -> None:
+    """The local copy of one report's artifacts; report.json goes last, so it marks a whole copy."""
+    folder = cache_folder(season, kind)
+    _write_atomically(folder / PREDICTIONS_FILE, predictions_body)
+    _write_atomically(folder / REPORT_FILE, report_body)
+
+
+def _read_cache(season: str, kind: str) -> tuple[bytes, bytes] | None:
+    """The cached artifacts, if both are there and the CSV is the one the report names."""
+    folder = cache_folder(season, kind)
+    try:
+        report_body = (folder / REPORT_FILE).read_bytes()
+        predictions_body = (folder / PREDICTIONS_FILE).read_bytes()
+        expected = json.loads(report_body)["predictions"]["sha256"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return (report_body, predictions_body) if _sha256(predictions_body) == expected else None
+
+
+def predictions_csv(predictions: pd.DataFrame) -> bytes:
+    return predictions.to_csv(index=False).encode()
+
+
+def read_predictions(body: bytes) -> pd.DataFrame:
+    return pd.read_csv(io.BytesIO(body), dtype={"game_id": str, "game_date": str})
+
+
+def _saved(report: dict, predictions: pd.DataFrame) -> dict:
+    """A report and its games in the form the MCP tools return."""
+    return {"status": report["status"], "reason": report["unavailable_reason"], "report": report,
+            "predictions": _table(predictions),
+            "by_team": team_records(predictions) if len(predictions) else []}
+
+
+def save_report(report: dict, predictions: pd.DataFrame) -> dict:
+    """Publish one report and its game predictions to the model store, then refresh the cache.
+
+    The CSV is written first and report.json, which names the CSV's SHA-256, last.
+    """
+    missing = [c for c in REQUIRED_COLUMNS if c not in predictions]
+    if missing:
+        raise ValueError(f"The predictions have no {', '.join(missing)} column.")
+    if predictions["game_id"].duplicated().any():
+        raise ValueError("The predictions have more than one row for a game.")
+    if report["games_scored"] != len(predictions):
+        raise ValueError(f"The report scores {report['games_scored']} games; the CSV has {len(predictions)}.")
+    predictions_body = predictions_csv(predictions)
+    report = {**report, "predictions": {"file": PREDICTIONS_FILE, "games": len(predictions),
+                                        "sha256": _sha256(predictions_body)}}
+    report_body = json.dumps(report, indent=2, allow_nan=False,
+                             default=lambda value: value.item()).encode()
+    season, kind = report["season"], report["evaluation_type"]
+    folder = report_folder(season, kind)
+    store_put(f"{folder}/{PREDICTIONS_FILE}", predictions_body, "text/csv")
+    store_put(f"{folder}/{REPORT_FILE}", report_body, "application/json")
+    write_cache(season, kind, report_body, predictions_body)
+    return _saved(report, read_predictions(predictions_body))
+
+
+def read_artifacts(season: str, kind: str) -> tuple[bytes, bytes, str] | None:
+    """(report.json, CSV, where the CSV came from), or None if the store has no such report.
+
+    The store's report.json is always read, so a report removed or replaced there is not served
+    from the cache. The CSV comes from the cache when the cached report.json is the same; otherwise
+    both are downloaded and cached. When the store cannot be reached, a whole cached copy is used.
+    """
+    cached = _read_cache(season, kind)
+    folder = report_folder(season, kind)
+    try:
+        report_body = store_get(f"{folder}/{REPORT_FILE}")
+    except StoreError:
+        if cached is None:
+            raise
+        return (*cached, "cache (store unreachable)")
+    if report_body is None:
+        return None
+    if cached is not None and cached[0] == report_body:
+        return (*cached, "cache")
+    predictions_body = store_get(f"{folder}/{PREDICTIONS_FILE}")
+    try:
+        expected = json.loads(report_body)["predictions"]["sha256"]
+    except (ValueError, KeyError, TypeError) as error:
+        raise StoreError(f"{folder}/{REPORT_FILE} in {model_store()} does not name its CSV.") from error
+    if predictions_body is None or _sha256(predictions_body) != expected:
+        raise StoreError(f"{folder}/{PREDICTIONS_FILE} in {model_store()} is missing or is not "
+                         f"the file {REPORT_FILE} names.")
+    write_cache(season, kind, report_body, predictions_body)
+    return report_body, predictions_body, "store"
+
+
+def read_report(season: str, kind: str) -> dict | None:
+    """A saved report, in the form the MCP tools return, or None if it has not been saved."""
+    artifacts = read_artifacts(season, kind)
+    if artifacts is None:
+        return None
+    report_body, predictions_body, source = artifacts
+    try:
+        saved = _saved(json.loads(report_body), read_predictions(predictions_body))
+    except (ValueError, KeyError) as error:
+        raise StoreError(f"Could not read the {season} {kind} report: {error}") from error
+    return {**saved, "loaded_from": source}
 
 
 def load_report(season: str, kind: str) -> dict:
@@ -188,12 +336,27 @@ def load_report(season: str, kind: str) -> dict:
                      "by_team": []}
 
 
+# --- trained models -------------------------------------------------------------------------
+
+
+def model_pointer(season: str) -> str:
+    return f"models/{season}.json"
+
+
+def save_trained_model(season: str, model: dict) -> None:
+    """Name the season's trained model package (what `trained_model` returns)."""
+    store_put(model_pointer(season), json.dumps(model, indent=2).encode(), "application/json")
+
+
 def trained_model(season: str) -> dict | None:
-    """The season's trained model, as named by its saved report."""
-    saved = read_report(season, "held_out" if season == "2025-26" else "backtest")
-    if saved is None:
+    """The season's trained model package, or None if none has been trained.
+
+    Keys: version, run_id, training_cutoff, training, baseline_training.
+    """
+    body = store_get(model_pointer(season))
+    if body is None:
         return None
-    report = saved["report"]
-    return {"version": report["model_version"], "run_id": report["run_id"],
-            "training_cutoff": report["training_cutoff"], "training": report["training"],
-            "baseline_training": report["baseline"]["training"]}
+    try:
+        return json.loads(body)
+    except ValueError as error:
+        raise StoreError(f"Could not read {model_pointer(season)}: {error}") from error

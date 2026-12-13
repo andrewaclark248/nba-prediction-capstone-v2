@@ -86,7 +86,7 @@ def test_no_away_picks_has_no_accuracy(saved):
 
 
 def test_committed_files_match_the_known_results():
-    for season, correct, games in (("2025-26", 852, 1230), ("2026-27", 92, 139)):
+    for season, correct, games in (("2025-26", 856, 1230), ("2026-27", 215, 329)):
         summary = server.get_validation(season)["summary"]
         assert (summary["correct"], summary["games"]) == (correct, games)
         assert len(summary["by_team"]) == 30

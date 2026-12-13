@@ -166,6 +166,68 @@ def team_form(tg: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+STRATEGY_MIN_GAMES = 5
+STRATEGY_STATS = ["fga", "fgm", "fg3a", "fta", "oreb", "ast", "tov", "opp_dreb", "opp_pts"]
+STRATEGIES = {  # (metric, lowest percentile, highest percentile): every rule must hold
+    "pace_and_space": [("pace", 70, 100), ("fg3a_rate", 60, 100)],
+    "three_point_heavy": [("fg3a_rate", 80, 100)],
+    "paint_attack": [("ft_rate", 75, 100), ("fg3a_rate", 0, 40)],
+    "crash_the_glass": [("oreb_pct", 80, 100)],
+    "grind_it_out": [("pace", 0, 25), ("opp_pts_per_100", 0, 40)],
+    "ball_movement": [("ast_rate", 80, 100)],
+}
+
+
+def strategy_percentiles(tg: pd.DataFrame) -> pd.DataFrame:
+    """Each team's style before each of its games, ranked against every team's as of that date.
+
+    A team's style is its previous ten games this season, on earlier dates. A team with fewer
+    than five has no percentile and is not ranked. The rules are the data pipeline's.
+    """
+    done = tg[tg["pts"].notna()].sort_values(["season", "team_id", "tipoff"], kind="mergesort")
+    team_season = done.groupby(["season", "team_id"], sort=False)
+    w = team_season[STRATEGY_STATS].rolling(WINDOW, min_periods=1).sum()
+    w = w.reset_index(level=[0, 1], drop=True).reindex(done.index)
+    n = (team_season.cumcount() + 1).clip(upper=WINDOW)
+    poss = w["fga"] - w["oreb"] + w["tov"] + 0.44 * w["fta"]
+    style = pd.DataFrame({
+        "pace": poss / n, "fg3a_rate": w["fg3a"] / w["fga"], "ft_rate": w["fta"] / w["fga"],
+        "oreb_pct": w["oreb"] / (w["oreb"] + w["opp_dreb"]),
+        "opp_pts_per_100": 100 * w["opp_pts"] / poss, "ast_rate": w["ast"] / w["fgm"]})
+    ranked = list(style)
+    style = style.where(n >= STRATEGY_MIN_GAMES)
+    style = style.assign(games=n, season=done["season"], team_id=done["team_id"],
+                         last_date=done["game_date"])
+
+    # Every team of the season on every date of the season, with its latest earlier game.
+    dates = tg[["season", "game_date"]].drop_duplicates()
+    teams = tg[["season", "team_id"]].drop_duplicates()
+    asof = pd.merge_asof(dates.merge(teams, on="season").sort_values("game_date"),
+                         style.sort_values("last_date"), left_on="game_date",
+                         right_on="last_date", by=["season", "team_id"],
+                         allow_exact_matches=False)
+    day = asof.groupby(["season", "game_date"])[ranked]
+    asof[ranked] = (day.rank(pct=True, method="average") * 100).round(1)
+    out = tg[["season", "game_date", "team_id"]].merge(
+        asof.drop(columns="last_date"), on=["season", "game_date", "team_id"], how="left",
+        validate="one_to_one")
+    return out.set_index(tg.index)[["games", *ranked]]
+
+
+def team_strategy(tg: pd.DataFrame) -> pd.DataFrame:
+    """Coaching-strategy flags (1/0), all 0 with strategy_available 0 below five earlier games."""
+    style = strategy_percentiles(tg)
+    available = style["games"] >= STRATEGY_MIN_GAMES
+    out = pd.DataFrame(index=tg.index)
+    for name, rules in STRATEGIES.items():
+        flag = available
+        for metric, low, high in rules:
+            flag = flag & style[metric].between(low, high)
+        out[f"strategy_{name}"] = flag.astype(int)
+    out["strategy_available"] = available.astype(int)
+    return out
+
+
 ROTATION_SUMS = ["minutes", "pts", "oreb", "dreb", "ast", "stl", "blk", "tov", "pf", "fg3m",
                  "plus_minus"]
 ROTATION_RATIOS = {"fg_pct": (lambda p: p["fgm"], lambda p: p["fga"], ["fgm", "fga"]),
@@ -318,7 +380,7 @@ def build_features(players: pd.DataFrame) -> pd.DataFrame:
     p = player_box_scores(players, games)
     members = select_rotations(tg, p)
     per_team = pd.concat([tg[["game_id", "is_home"]], team_record_and_rest(tg), team_form(tg),
-                          rotation_stats(tg, members, recent_player_stats(p))], axis=1)
+                          team_strategy(tg), rotation_stats(tg, members, recent_player_stats(p))], axis=1)
     table = games[["game_id", "season", "game_date", "home_win", *HEALTH_COLUMNS]].copy()
     for side, is_home in (("home", True), ("away", False)):
         rows = per_team[per_team["is_home"] == is_home].drop(columns="is_home")
